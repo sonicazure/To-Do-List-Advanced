@@ -7,7 +7,8 @@
 - 磁吸缩放修复：`classic_app.py` 的 `snap_workspace_height` 移除空白区 `repeat(slot_height)` 虚拟空槽吸附。空白区自由平滑缩放；从下往回收抵达最后一条待办底部时吸附缓冲；继续上推突破阻力后在真实卡片底部逐条磁吸；总条目 ≤ 3 条时全空白区平滑无顿挫。
 - 高清化与字体：`classic_widgets.py` 的 `native_font` 在高分屏改用 `PreferNoHinting`（100% 屏 `PreferVerticalHinting`）并全窗补齐 `TextAntialiasing`；标题采用 `Bodoni MT`（SemiBold 15.5pt），侧边双 Tag 采用 `Segoe UI Variable Small`，全界面加粗位置（弹窗标题、分组标题、表头及待办加粗态）统一采用 `Noto Serif SC Bold` 替代微软雅黑加粗，切换按键与主按钮保持全局正文字体不加粗，默认正文回退优先 `Microsoft YaHei UI`（用户自选字体仍全部保留）。修复保存路径文件夹图标按高分屏 `dpr` 渲染与大图物理像素显示；合并设置面板为单卡片，统一表单与按钮字号并舒展翻译设置弹窗宽度。
 - 动效与交互：侧边双书签改亚像素浮点平移（`OutQuart`、80/90ms 防误触延迟、左侧 4px 圆角与 2px 琥珀金指示条）；抽屉切页改 `260ms OutQuart` 轻纵深过渡；小眼睛收展改 `240ms OutQuart`；待办卡片圆圈首行对齐、点圆圈 0ms 立即完成、3px 微圆角、90ms 柔和悬停、`QPlainTextEdit` 自适应多行编辑、拖拽至上下边缘持续自动滚动；`ClassicSwitch` 新增 120ms 滑块过渡。
-- 弹窗重塑：`ClassicDialog` 升级为 9px 圆角纸面卡片窗口与 4px 上浮淡入；设置、翻译、设置密钥、新建待办及任务详情/章节弹窗统一深墨主标题、次色分组小标题、`settingsCard` 分组卡片、凹槽分段控件、圆角输入框、主次按钮层级与柔和选中态任务表；字体枚举列表进程级缓存。
+- 弹窗彻底重构（Editorial Paper 编辑部纸笺风）：所有内部弹窗（偏好设置、文档翻译、模型与密钥、浮动新建待办及任务详情/章节选择）升级为 12px 圆角纸面卡片与暖炭墨/象牙白主按钮体系；设置窗口新增亮/暗主题视觉缩略卡、Apple Books 式字号刻度尺与无冗余标签底栏；翻译窗口新增顶部独立模型与密钥状态条、两列并排输出目录与语言、以及两行式现代任务卡片流 `TaskCardList`（完整保留右键菜单与双击详情）；新建待办重构为无顶栏浮动纸条。
+- 模型预设更新（2026-11-27）：`config/providers.json` 复核并升级 GPT → `gpt-6.2-sol`（GPT-6.2 Sol）、Gemini → `gemini-4-hydrogen`（Gemini 4 Hydrogen）、千问 → `qwen4-max`（Qwen4 Max），旧预设加入 `previous_models` 自动平滑升级；`app/engine/translation_service.py` 同步适配 `gpt-6.2`、`gemini-4` 与 `glm-5.4` 思考参数。
 - 功能联动：新增 `picture_ocr.py` 与 `translation_helpers.py`。保留贴图画布右键直接锁定/解锁；大图预览新增淡入淡出、页码与缩放比胶囊，顶栏集成离线 RapidOCR（提取文字 / 转为待办）。文档看板统一标题为 `File Translator`，新增 2.5px 琥珀色实时进度条（纯运行时字段不触发写盘）、运行期新完成任务底部通知一键打开译稿、翻译设置新增术语表直达入口。
 - 清理：移除未调用的思源宋体加载代码及闲置 24 MB `SourceHanSerifSC-SemiBold.otf`，清理根目录 `validation-paper-boat/` 与 `debug.log`。`app/engine/` 引擎文件未修改，规则指纹不变。
 

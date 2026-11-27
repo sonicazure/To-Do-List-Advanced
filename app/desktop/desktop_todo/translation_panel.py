@@ -210,7 +210,7 @@ class TranslationPanel(QDialog):
         from .classic_metrics import TRANSLATION_PANEL_HEIGHT,PAPER_STACK_INSET,TODO_SCROLLBAR_WIDTH
         from .classic_dialogs import FontFamilyPicker
         from .document_board import DocumentBoard,PaperStack
-        from .translation_widgets import AlphaRange,FinalFormatPicker,OutputPath,FilledTaskTable
+        from .translation_widgets import AlphaRange,FinalFormatPicker,OutputPath,ModelStatusCard,TaskCardList
         self.host = self.parentWidget()
         for effect in (Qt.UI_AnimateTooltip,Qt.UI_FadeTooltip):QApplication.setEffectEnabled(effect,False)
         # Only the top-level window owns the translucent backing store.
@@ -255,113 +255,115 @@ class TranslationPanel(QDialog):
         self.message = QLabel('',self)
         self.message.hide()
         self.aux_dialog=None
+        from .interaction_motion import spaced
         self.advanced = QWidget()
         self.advanced.setObjectName('translationAdvanced')
         advanced = QVBoxLayout(self.advanced)
-        advanced.setContentsMargins(0,0,0,0)
-        from .interaction_motion import spaced
-        advanced.setSpacing(8)
-        self.settings_card=QFrame()
-        self.settings_card.setObjectName('settingsCard')
-        card_layout=QVBoxLayout(self.settings_card)
-        card_layout.setContentsMargins(10,4,10,4)
-        card_layout.setSpacing(0)
-        advanced.addWidget(self.settings_card)
-        self.settings_labels=[]
-        self.settings_rows=[]
-        def row(label,control):
-            if card_layout.count()>0:
-                sep=QFrame();sep.setObjectName('rowDivider');sep.setFixedHeight(1)
-                card_layout.addWidget(sep)
-            container=QWidget()
-            layout=QHBoxLayout(container);layout.setContentsMargins(0,4,0,4);layout.setSpacing(8)
-            caption=QLabel(label);self.settings_labels.append(caption);self.settings_rows.append(container)
-            layout.addWidget(caption,0,Qt.AlignVCenter);layout.addStretch()
-            if isinstance(control,QHBoxLayout):layout.addLayout(control);layout.setAlignment(control,Qt.AlignVCenter)
-            else:layout.addWidget(control,0,Qt.AlignVCenter)
-            card_layout.addWidget(container)
-        self.output=OutputPath(self.preferences.get('output',desktop_path()))
+        advanced.setContentsMargins(0, 0, 0, 0)
+        advanced.setSpacing(10)
+
+        # 1. Top Model & API Key Status Card
+        self.model_card = ModelStatusCard(self.host)
+        self.model_card.clicked.connect(self.configure_key)
+        self.key_button = self.model_card
+        advanced.addWidget(self.model_card)
+
+        # 2. Side-by-side Output Directory & Archive Language
+        self.editorial_captions = []
+        self.editorial_switch_labels = []
+        two_col = QHBoxLayout()
+        two_col.setContentsMargins(0, 2, 0, 2)
+        two_col.setSpacing(10)
+
+        out_col = QVBoxLayout(); out_col.setSpacing(4)
+        out_cap = QLabel('输出目录'); self.editorial_captions.append(out_cap)
+        self.output = OutputPath(self.preferences.get('output', desktop_path()))
+        self.output.set_host(self.host)
         self.output.setObjectName('translationOutput')
         self.output.setMinimumWidth(0)
-        self.output.textChanged.connect(lambda *_:self.output.setCursorPosition(0) if not self.output.hasFocus() else None)
-        self.output.editingFinished.connect(lambda:self.output.setCursorPosition(0))
-        self.output_action=QAction('选择保存位置',self.output)
-        self.output.addAction(self.output_action,QLineEdit.TrailingPosition)
+        self.output.clicked.connect(self.choose_output)
+        self.output_action = QAction('选择保存位置', self.output)
         self.output_action.triggered.connect(self.choose_output)
-        row('保存位置',self.output)
-        self.language=FontFamilyPicker(populate_fonts=False)
+        out_col.addWidget(out_cap); out_col.addWidget(self.output)
+        two_col.addLayout(out_col, 1)
+
+        lang_col = QVBoxLayout(); lang_col.setSpacing(4)
+        lang_cap = QLabel('归档语言'); self.editorial_captions.append(lang_cap)
+        self.language = FontFamilyPicker(populate_fonts=False)
         self.language.setAccessibleName('归档语言')
-        for label,value in [('自动识别','auto'),('中文 / 中英混排','zh'),('英文','en'),('其他外文','other')]:
-            self.language.addItem(label,value)
-        self.language.setCurrentIndex(max(0,self.language.findData(self.preferences.get('language','auto'))))
-        row('归档语言',self.language)
-        self.repair=ClassicSwitch(self.host)
-        self.repair.setAccessibleName('AI修复OCR扫描结果')
-        self.key_button=QPushButton('密钥')
-        self.key_button.clicked.connect(self.configure_key)
-        repair_row=QHBoxLayout();repair_row.setSpacing(6)
-        repair_row.addWidget(self.key_button,0,Qt.AlignVCenter);repair_row.addWidget(self.repair,0,Qt.AlignVCenter)
-        row('AI修复OCR扫描结果',repair_row)
-        self.cleanup=ClassicSwitch(self.host)
-        self.cleanup.setAccessibleName('完成后清理任务数据')
-        self.cleanup.setChecked(self.preferences.get('cleanup_success',True))
-        self.cleanup.toggled.connect(lambda *_:self.save_preferences())
-        row('完成后清理任务数据',self.cleanup)
-        self.glossary_button=QPushButton('打开术语表')
-        self.glossary_button.setAccessibleName('打开术语表')
-        self.glossary_button.clicked.connect(self.open_glossary)
-        row('术语表',self.glossary_button)
-        self._repair_by_mode={'translate':True,'chinese':True,'archive':False}
-        self._last_mode=None
+        for label, value in [('自动识别', 'auto'), ('中文 / 中英混排', 'zh'), ('英文', 'en'), ('其他外文', 'other')]:
+            self.language.addItem(label, value)
+        self.language.setCurrentIndex(max(0, self.language.findData(self.preferences.get('language', 'auto'))))
+        lang_col.addWidget(lang_cap); lang_col.addWidget(self.language)
+        two_col.addLayout(lang_col, 1)
+        advanced.addLayout(two_col)
+
+        # 3. Clean open switch rows
+        def switch_row(label_text, switch_widget):
+            r = QHBoxLayout(); r.setContentsMargins(0, 2, 0, 2)
+            lbl = QLabel(label_text); self.editorial_switch_labels.append(lbl)
+            r.addWidget(lbl); r.addStretch(); r.addWidget(switch_widget)
+            advanced.addLayout(r)
+
+        self.repair = ClassicSwitch(self.host)
+        self.repair.setAccessibleName('AI 修复 OCR 扫描断词')
+        switch_row('AI 修复 OCR 扫描断词', self.repair)
+
+        self.cleanup = ClassicSwitch(self.host)
+        self.cleanup.setAccessibleName('完成后自动清理缓存')
+        self.cleanup.setChecked(self.preferences.get('cleanup_success', True))
+        self.cleanup.toggled.connect(lambda *_: self.save_preferences())
+        switch_row('完成后自动清理缓存', self.cleanup)
+
+        self._repair_by_mode = {'translate': True, 'chinese': True, 'archive': False}
+        self._last_mode = None
         self.mode.currentIndexChanged.connect(self.draft_changed)
         self.mode.activated.connect(self.draft_changed)
         self.language.currentIndexChanged.connect(self.sync_options)
         self.repair.toggled.connect(self.repair_changed)
         self.sync_options()
+
+        # Auxiliary areas (EPUB Chapters, API Key)
         self.chapter_area = QWidget(self)
         chapter_layout = QVBoxLayout(self.chapter_area)
-        chapter_layout.setContentsMargins(0,0,0,0)
-        chapter_layout.setSpacing(spaced(6))
+        chapter_layout.setContentsMargins(0, 0, 0, 0)
+        chapter_layout.setSpacing(8)
         chapter_hint = QLabel('分别勾选章节；父项不自动包含子章节。')
+        chapter_hint.setObjectName('fieldNote')
         chapter_hint.setWordWrap(True)
         chapter_layout.addWidget(chapter_hint)
         self.chapter_list = QListWidget()
-        self.chapter_list.setFixedHeight(150)
+        self.chapter_list.setObjectName('chapterList')
+        self.chapter_list.setFixedHeight(170)
         chapter_layout.addWidget(self.chapter_list)
         use_chapters = QPushButton('使用勾选章节')
         use_chapters.setObjectName('applyChapters')
         use_chapters.clicked.connect(self.apply_chapters)
-        chapter_layout.addWidget(use_chapters)
+        chapter_layout.addWidget(use_chapters, 0, Qt.AlignRight)
         self.chapter_area.hide()
         self.build_key_area()
 
-        self.task_heading=QLabel('任务记录')
-        self.task_heading.setContentsMargins(2,2,0,0)
-        advanced.addWidget(self.task_heading)
-        self.table=FilledTaskTable(0,3)
-        self.table.setHorizontalHeaderLabels(['文档','状态','阶段'])
-        for i in range(3):self.table.horizontalHeaderItem(i).setTextAlignment(Qt.AlignLeft|Qt.AlignVCenter)
-        self.table.setLayoutDirection(Qt.LeftToRight)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.table.setFixedHeight(150)
-        self.table.setMinimumWidth(0)
-        header=self.table.horizontalHeader()
-        header.setLayoutDirection(Qt.LeftToRight)
-        header.setDefaultAlignment(Qt.AlignLeft|Qt.AlignVCenter)
-        header.setSectionResizeMode(QHeaderView.Interactive)
-        header.setSectionResizeMode(2,QHeaderView.Stretch)
-        header.setStretchLastSection(True)
-        header.setCascadingSectionResizes(False)
-        header.setMinimumSectionSize(28)
-        self.table.verticalHeader().hide()
-        self.table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
-        self.table.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        # 4. Divider + Task Header + Glossary link + Editorial Task Card Feed
+        divider = QFrame(); divider.setObjectName('editorialDivider'); divider.setFixedHeight(1)
+        advanced.addSpacing(2); advanced.addWidget(divider); advanced.addSpacing(2)
+
+        task_head = QHBoxLayout(); task_head.setContentsMargins(0, 0, 0, 0)
+        self.task_heading = QLabel('任务记录 · 0')
+        task_head.addWidget(self.task_heading)
+        task_head.addStretch()
+        self.glossary_button = QPushButton('术语表 ↗')
+        self.glossary_button.setObjectName('amberLink')
+        self.glossary_button.setAccessibleName('打开术语表')
+        self.glossary_button.clicked.connect(self.open_glossary)
+        task_head.addWidget(self.glossary_button)
+        advanced.addLayout(task_head)
+
+        self.table = TaskCardList(self.host)
+        self.table.setFixedHeight(196)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.task_context_menu)
         self.table.itemSelectionChanged.connect(self.show_details)
-        self.table.cellDoubleClicked.connect(lambda *_:self.details())
+        self.table.itemDoubleClicked.connect(lambda *_: self.details())
         advanced.addWidget(self.table)
         self.details_area = QWidget(self)
         details_layout = QVBoxLayout(self.details_area)
@@ -495,7 +497,9 @@ class TranslationPanel(QDialog):
         path = QFileDialog.getExistingDirectory(self,'保存位置',self.output.text())
         if path:
             self.output.setText(path)
+            self.output.setToolTip(path)
             self.output.setCursorPosition(0)
+            self.output.update()
 
     def sync_options(self):
         archive = (self.mode.currentData() or self.preferences.get('mode','translate')) == 'archive'
@@ -764,6 +768,31 @@ class TranslationPanel(QDialog):
     def refresh(self):
         self.task_monitor.refresh()
 
+    def refresh_model_status_card(self):
+        if not hasattr(self, 'model_card'):
+            return
+        try:
+            backend = self.model_settings()
+            data = backend.read_settings()
+            selected = data.get('selected', 'deepseek')
+            preset = next((item for item in backend.catalog() if item['id'] == selected), None)
+            profile = backend.profile_for(selected, data)
+            provider_name = preset['name'] if preset else selected
+            model_id = profile.get('model', '')
+            if preset and model_id == preset.get('model') and preset.get('model_name'):
+                model_label = preset['model_name']
+            else:
+                model_label = model_id or '未设置模型'
+            title = model_label if provider_name.lower() in model_label.lower() else f'{provider_name} · {model_label}'
+            try:
+                backend.resolve_key(profile)
+                key_saved = True
+            except ValueError:
+                key_saved = False
+            self.model_card.set_status(title, key_saved)
+        except (OSError, ValueError):
+            self.model_card.set_status('点击配置模型', False)
+
     def refreshed(self, result):
         if result.get('error'):
             self.message.setText(result['error'])
@@ -775,26 +804,55 @@ class TranslationPanel(QDialog):
             return
         selected = (self.selected() or {}).get('id')
         self.rows = rows
-        self.table.blockSignals(True)
-        self.table.setRowCount(len(self.rows))
-        for i,row in enumerate(self.rows):
-            details = row['details']
-            progress = f" {details.get('done',0)}/{details['total']}" if details.get('total') else ''
-            values = [Path(row['source']).name+(' · '+row['spec']['description'] if row['spec']['description'] else ''),
-                      '正在保存并暂停' if row['status']=='running' and row['pause'] else STATUS.get(row['status'],row['status']),
-                      STAGE.get(row['stage'],row['stage'])+progress]
-            for column,value in enumerate(values):
-                item = QTableWidgetItem(value)
-                if self.embedded:item.setFont(self.table.font())
-                item.setToolTip(value)
-                self.table.setItem(i,column,item)
-            if row['id'] == selected:
-                self.table.selectRow(i)
-        self.table.blockSignals(False)
         if self.embedded:
-            self.table.updateGeometries();self.table.fit_columns()
-        if self.rows and not selected:
-            self.table.selectRow(0)
+            cards = []
+            for row in self.rows:
+                details = row.get('details') or {}
+                ratio, progress_summary = compute_task_progress(row, STATUS, STAGE)
+                scope_desc = row['spec'].get('description') or '全文'
+                fmt = row['spec'].get('final_format', 'original' if row['spec'].get('mode') == 'archive' else 'bilingual')
+                fmt_label = dict((FINAL_FORMAT[v], t) for t, v in FINAL_OPTIONS).get(fmt, '中外对照')
+                stage_text = STAGE.get(row.get('stage', ''), row.get('stage', ''))
+                if details.get('total'):
+                    meta = f"{scope_desc} · {stage_text} {details.get('done', 0)}/{details['total']}"
+                else:
+                    meta = f"{scope_desc} · {fmt_label}"
+                if row['status'] == 'running' and row.get('pause'):
+                    badge = '暂停中'
+                elif row['status'] == 'running' and ratio is not None:
+                    badge = f'{round(ratio * 100)}%'
+                else:
+                    badge = STATUS.get(row['status'], row['status'])
+                tip = f"{row['source']}\n{progress_summary}" + (f"\n{row['error']}" if row.get('error') else '')
+                cards.append({
+                    'id': row['id'],
+                    'name': Path(row['source']).name,
+                    'meta': meta,
+                    'badge': badge,
+                    'status': row['status'],
+                    'progress': ratio,
+                    'tooltip': tip,
+                })
+            self.task_heading.setText(f'任务记录 · {len(self.rows)}')
+            self.table.set_tasks(cards, selected_id=selected)
+        else:
+            self.table.blockSignals(True)
+            self.table.setRowCount(len(self.rows))
+            for i, row in enumerate(self.rows):
+                details = row['details']
+                progress = f" {details.get('done', 0)}/{details['total']}" if details.get('total') else ''
+                values = [Path(row['source']).name + (' · ' + row['spec']['description'] if row['spec']['description'] else ''),
+                          '正在保存并暂停' if row['status'] == 'running' and row['pause'] else STATUS.get(row['status'], row['status']),
+                          STAGE.get(row['stage'], row['stage']) + progress]
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    item.setToolTip(value)
+                    self.table.setItem(i, column, item)
+                if row['id'] == selected:
+                    self.table.selectRow(i)
+            self.table.blockSignals(False)
+            if self.rows and not selected:
+                self.table.selectRow(0)
         active = sum(row['status'] in ('queued','running') for row in self.rows)
         issues = sum(row['status'] in ('failed','partial','blocked') for row in self.rows)
         summary = f'翻译：{active} 项处理中' if active else f'翻译：{issues} 项需处理' if issues else '翻译任务已保存，可打开结果'
@@ -858,13 +916,14 @@ class TranslationPanel(QDialog):
             QMessageBox.information(dialog or self,'任务详情',message)
 
     def style_menu(self,menu):
-        t=self.host.theme
+        from .classic_widgets import editorial_palette
+        pal=editorial_palette(self.host.theme_name)
         menu.setFont(self.font())
-        menu.setStyleSheet(f'''QMenu {{background:{t['panel']};color:{t['fg']};border:1px solid {t['border']};}}
-            QMenu::item {{padding:5px 12px;}}
-            QMenu::item:selected {{background:{t['hover']};color:{t['accent']};}}
-            QMenu::item:disabled {{color:{t['sub']};}}
-            QMenu::separator {{height:1px;background:{t['border']};margin:3px 6px;}}''')
+        menu.setStyleSheet(f'''QMenu {{background:{pal['surface']};color:{pal['fg']};border:1px solid {pal['border']};padding:4px;}}
+            QMenu::item {{padding:5px 14px;border-radius:4px;}}
+            QMenu::item:selected {{background:{pal['tint']};color:{pal['amber']};}}
+            QMenu::item:disabled {{color:{pal['sub']};}}
+            QMenu::separator {{height:1px;background:{pal['soft']};margin:4px 6px;}}''')
 
     def source_path(self,row):
         source=Path(row['source'])
@@ -1116,14 +1175,14 @@ class TranslationPanel(QDialog):
         layout=QVBoxLayout(self.key_area);layout.setContentsMargins(0,0,0,0);layout.setSpacing(0)
         layout.setAlignment(Qt.AlignTop)
         def key_row(widget,alignment=Qt.AlignmentFlag(0)):
-            if layout.count():layout.addSpacing(spaced(6))
+            if layout.count():layout.addSpacing(spaced(5))
             policy=widget.sizePolicy();policy.setVerticalPolicy(QSizePolicy.Fixed);widget.setSizePolicy(policy)
             layout.addWidget(widget,0,alignment)
         def field_lbl(text):
             lbl=QLabel(text);lbl.setObjectName('fieldLabel');return lbl
-        key_row(field_lbl('模型厂商'))
+        key_row(field_lbl('服务厂商'))
         self.provider_picker=FontFamilyPicker(populate_fonts=False)
-        self.provider_picker.setAccessibleName('模型厂商')
+        self.provider_picker.setAccessibleName('服务厂商')
         for item in self.model_settings().catalog():
             if item['id'] not in ('doubao','baidu','hunyuan'):self.provider_picker.addItem(item['name'],item['id'])
         key_row(self.provider_picker)
@@ -1131,7 +1190,7 @@ class TranslationPanel(QDialog):
         self.key_entry=QLineEdit();self.key_entry.setEchoMode(QLineEdit.Password);self.key_entry.setMinimumWidth(0)
         key_row(self.key_entry)
         self.provider_note=QLabel();self.provider_note.setObjectName('fieldNote');self.provider_note.setWordWrap(True);key_row(self.provider_note)
-        self.model_options=QPushButton('模型与接口');self.model_options.setObjectName('modelOptions')
+        self.model_options=QPushButton('▸ 自定义模型与接口');self.model_options.setObjectName('modelOptions')
         self.model_options.setCheckable(True)
         key_row(self.model_options,Qt.AlignLeft)
         self.model_fields=QWidget();fields=QVBoxLayout(self.model_fields);fields.setContentsMargins(0,spaced(6),0,0);fields.setSpacing(spaced(4))
@@ -1149,9 +1208,10 @@ class TranslationPanel(QDialog):
         self.model_animation.finished.connect(self.finish_model_reveal)
         self._model_target=False
         self.key_error=QLabel();self.key_error.setObjectName('fieldError');self.key_error.setWordWrap(True);self.key_error.setContentsMargins(0,spaced(6),0,0);self.key_error.hide();layout.addWidget(self.key_error)
-        self.save_key_button=QPushButton('保存副本密钥');self.save_key_button.setObjectName('saveProviderKey')
+        self.save_key_button=QPushButton('保存密钥');self.save_key_button.setObjectName('saveProviderKey')
         self.save_key_button.clicked.connect(lambda:self.save_key(self.key_entry.text()))
-        key_row(self.save_key_button)
+        layout.addSpacing(8)
+        key_row(self.save_key_button,Qt.AlignRight)
         self.provider_picker.currentIndexChanged.connect(self.provider_changed)
         self.model_options.toggled.connect(self.toggle_model_fields)
         self.model_entry.textEdited.connect(self.update_provider_note)
@@ -1160,6 +1220,8 @@ class TranslationPanel(QDialog):
 
     def toggle_model_fields(self,visible):
         visible=bool(visible)
+        if hasattr(self,'model_options'):
+            self.model_options.setText('▾ 自定义模型与接口' if visible else '▸ 自定义模型与接口')
         dialog=self.aux_dialog if self.embedded else None
         if dialog is None or not dialog.isVisible():
             self.model_animation.stop();self._model_target=visible
@@ -1232,7 +1294,7 @@ class TranslationPanel(QDialog):
         self.provider_picker.setCurrentIndex(max(0,self.provider_picker.findData(profile['provider'])))
         self.provider_picker.blockSignals(False);self.provider_changed()
         if self.embedded:
-            self.open_auxiliary('设置密钥',self.key_area,340)
+            self.open_auxiliary('模型与密钥',self.key_area,324)
             self.key_entry.setFocus()
             return
         dialog = QDialog(self)
@@ -1252,6 +1314,7 @@ class TranslationPanel(QDialog):
             self.toggle_model_fields(self.model_options.isChecked())
             return
         self.key_entry.clear();self._provider_drafts={}
+        self.refresh_model_status_card()
         if self.embedded:
             self.key_area.hide()
             self.close_auxiliary()

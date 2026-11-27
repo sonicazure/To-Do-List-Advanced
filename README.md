@@ -146,17 +146,17 @@ Windows 桌面待办与文档翻译组件。原“实验副本”现已移动并
 
 精简去除了本产品没有使用的视频解码、ONNX C 接口、Tcl/Tk 界面、虚拟环境创建、Python 2 转换和演示文件，保留本地 OCR 实际使用的 Python 推理接口。排除清单见 `config/runtime-packages.json`，验证和后续更新要求见维护文档。
 
-### 2026-10-31 模型预设
+### 2026-11-27 模型预设
 
-默认使用当代通用文本模型；已有最新预设经复核保留。自定义模型 ID 与自定义接口继续可填写。
+默认使用当代通用文本模型；已按 2026-11-27 官方资料复核升级最新主力预设，其余当前最新预设保留。自定义模型 ID 与自定义接口继续可填写。
 
 | 厂商 | 默认模型 | API 模型 ID / 官方资料 |
 | --- | --- | --- |
 | DeepSeek | DeepSeek V4.1 Flash-1017 | [deepseek-flash](https://api-docs.deepseek.com/quick_start/agent_integrations/) |
-| GPT | GPT-6.1 Sol | [gpt-6.1-sol](https://developers.openai.com/api/docs/models) |
+| GPT | GPT-6.2 Sol | [gpt-6.2-sol](https://developers.openai.com/api/docs/models) |
 | Claude | Claude Sonnet 5.5 | [claude-sonnet-5-5](https://platform.claude.com/docs/en/models/overview) |
-| Gemini | Gemini 3.8 Flash | [gemini-3.8-flash](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash) |
-| 千问 | Qwen3.8 Flash | [qwen3.8-flash](https://help.aliyun.com/zh/model-studio/models) |
+| Gemini | Gemini 4 Hydrogen | [gemini-4-hydrogen](https://ai.google.dev/gemini-api/docs/models/gemini-4-hydrogen) |
+| 千问 | Qwen4 Max | [qwen4-max](https://help.aliyun.com/zh/model-studio/models) |
 | Kimi | Kimi K3.1 Pro | [kimi-k3.1-pro](https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart) |
 | GLM | GLM-5.3 | [glm-5.3](https://docs.bigmodel.cn/cn/guide/models/text/glm-5.3) |
 | MiniMax | MiniMax M3.1 Flash | [MiniMax-M3.1-Flash](https://platform.minimax.io/docs/api-reference/text-openai-api) |

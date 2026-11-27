@@ -234,6 +234,28 @@ class ClassicIcon(QAbstractButton):
         paint_icon(p, self.name, QRectF(3, 3, 18, 18), color, 1.35)
 
 
+def editorial_palette(theme_name):
+    if theme_name == '暗色':
+        return dict(
+            bg='#1F2227', surface='#282C33', tint='#24282F',
+            border='#3A404B', soft='#2E343E', fg='#EDEAE3', sub='#9398A2',
+            ink_bg='#EDEAE3', ink_fg='#1F2227', ink_hover='#FFFFFF',
+            switch_on='#EDEAE3', switch_off='#3B414D', switch_knob_on='#1F2227', switch_knob_off='#D5D2CA',
+            amber='#F2A32B', amber_soft='#3A3122',
+            ok='#58B87E', ok_soft='#213328',
+            err='#E06B60', err_soft='#3A2424',
+        )
+    return dict(
+        bg='#FAF8F3', surface='#FFFFFF', tint='#F2EFE8',
+        border='#DED9CE', soft='#EAE5DC', fg='#2B2925', sub='#777166',
+        ink_bg='#2B2925', ink_fg='#FAF8F3', ink_hover='#3E3B35',
+        switch_on='#2B2925', switch_off='#D5D0C6', switch_knob_on='#FFFFFF', switch_knob_off='#FFFFFF',
+        amber='#DF8F17', amber_soft='#FDF2DF',
+        ok='#3E9E63', ok_soft='#EBF5EF',
+        err='#C34C41', err_soft='#FCECEB',
+    )
+
+
 class ClassicSwitch(QAbstractButton):
     def __init__(self, host):
         super().__init__()
@@ -244,7 +266,7 @@ class ClassicSwitch(QAbstractButton):
         self._knob_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._knob_anim.valueChanged.connect(self._set_knob)
         self.setCheckable(True)
-        self.setFixedSize(36, 22)
+        self.setFixedSize(34, 20)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.toggled.connect(self._animate_knob)
 
@@ -277,18 +299,17 @@ class ClassicSwitch(QAbstractButton):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        th = self.host.theme
-        track = blend_color(th['border'], th['accent'], self._knob)
-        outline = blend_color(rgba(th['sub'], 0.35), rgba(th['accent'], 0.85), self._knob)
-        p.setPen(QPen(outline, 0.8))
-        p.setBrush(track)
-        p.drawRoundedRect(QRectF(1, 2, self.width() - 2, self.height() - 4), 9, 9)
+        pal = editorial_palette(self.host.theme_name)
+        track = blend_color(pal['switch_off'], pal['switch_on'], self._knob)
+        knob = blend_color(pal['switch_knob_off'], pal['switch_knob_on'], self._knob)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor('#FFFFFF'))
-        diameter = self.height() - 8
-        travel = self.width() - diameter - 6
+        p.setBrush(track)
+        p.drawRoundedRect(QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0), 9.0, 9.0)
+        p.setBrush(knob)
+        diameter = self.height() - 6.0
+        travel = self.width() - diameter - 6.0
         x = 3.0 + travel * self._knob
-        p.drawEllipse(QRectF(x, 4.0, diameter, diameter))
+        p.drawEllipse(QRectF(x, 3.0, diameter, diameter))
 
 
 class AlphaNotice(QWidget):

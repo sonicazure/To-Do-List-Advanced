@@ -1,4 +1,4 @@
-"""Modern warm-paper dialogs and live settings, with native-DPI HD rendering."""
+"""Editorial Paper dialogs and live settings: Things 3 + physical stationery craft."""
 import weakref
 from functools import lru_cache
 from PySide6.QtCore import (Qt, QTimer, QPoint, QSignalBlocker, QPointF, QRectF, QEvent,
@@ -9,12 +9,15 @@ from PySide6.QtGui import (QFontDatabase, QPainter, QPen, QColor, QPalette, QCur
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QSlider, QComboBox, QWidget, QListView,
                                QAbstractItemView, QProxyStyle, QStyle, QStyleFactory,
-                               QApplication, QFrame, QStyledItemDelegate)
-from .classic_widgets import native_font, bold_ui_font, ClassicSwitch, ClassicIcon, rgba
-from .classic_metrics import LIST_TOP, DIALOG_WIDTH
+                               QApplication, QFrame, QStyledItemDelegate, QAbstractButton)
+from .classic_widgets import native_font, bold_ui_font, editorial_palette, ClassicSwitch, ClassicIcon, rgba
+from .classic_metrics import LIST_TOP
 from .constants import SIZE_CHOICES, THEMES
 from .autostart import get_autostart, set_autostart
 from .interaction_motion import spaced, compact_fields, field_height, native_fades
+
+EDITORIAL_SETTINGS_WIDTH = 324
+EDITORIAL_ADD_WIDTH = 324
 
 
 @lru_cache(maxsize=1)
@@ -23,130 +26,131 @@ def cached_font_families():
 
 
 def apply_dialog_title(label, host):
-    font = bold_ui_font(host.font_size + 1)
+    pal = editorial_palette(host.theme_name)
+    font = bold_ui_font(max(11, host.font_size + 1))
     label.setFont(font)
-    label.setFixedHeight(max(24, label.fontMetrics().height() + 2))
-    label.setStyleSheet(f"color:{host.theme['header_fg']};background:transparent;")
+    label.setFixedHeight(max(26, label.fontMetrics().height() + 4))
+    label.setStyleSheet(f"color:{pal['fg']};background:transparent;")
 
 
 def apply_settings_heading(label, host):
-    font = bold_ui_font(max(8, host.font_size - 1))
+    pal = editorial_palette(host.theme_name)
+    font = native_font(host.font_family, max(8, host.font_size - 2))
     label.setFont(font)
-    label.setFixedHeight(max(18, label.fontMetrics().height() + 2))
-    label.setStyleSheet(f"color:{host.theme['sub']};background:transparent;")
+    label.setFixedHeight(max(16, label.fontMetrics().height() + 2))
+    label.setStyleSheet(f"color:{pal['sub']};background:transparent;")
 
 
-def apply_settings_action(button, host, primary=False):
-    t = host.theme
+def apply_settings_action(button, host, primary=False, subtle=False):
+    pal = editorial_palette(host.theme_name)
     if primary:
-        accent_hover = QColor(t['accent']).lighter(108).name()
-        accent_press = QColor(t['accent']).darker(108).name()
         button.setStyleSheet(f"""
             QPushButton {{
-                background:{t['accent']};color:{t['on_accent']};
-                border:none;border-radius:6px;padding:5px 14px;
+                background:{pal['ink_bg']};color:{pal['ink_fg']};
+                border:none;border-radius:7px;padding:5px 16px;
             }}
-            QPushButton:hover {{background:{accent_hover};}}
-            QPushButton:pressed {{background:{accent_press};}}
-            QPushButton:disabled {{background:{t['border']};color:{t['sub']};}}
+            QPushButton:hover {{background:{pal['ink_hover']};}}
+            QPushButton:pressed {{background:{pal['amber']};color:{pal['ink_fg']};}}
+            QPushButton:disabled {{background:{pal['border']};color:{pal['sub']};}}
+        """)
+    elif subtle:
+        button.setStyleSheet(f"""
+            QPushButton {{
+                background:transparent;color:{pal['sub']};
+                border:none;border-radius:5px;padding:2px 4px;text-align:left;
+            }}
+            QPushButton:hover {{color:{pal['fg']};}}
+            QPushButton:checked {{color:{pal['amber']};}}
         """)
     else:
         button.setStyleSheet(f"""
             QPushButton {{
-                background:{t['item']};color:{t['fg']};
-                border:1px solid {t['border']};border-radius:5px;padding:3px 10px;
+                background:{pal['surface']};color:{pal['fg']};
+                border:1px solid {pal['border']};border-radius:7px;padding:4px 10px;
             }}
             QPushButton:hover {{
-                background:{t['hover']};border-color:{t['accent']};color:{t['fg']};
+                background:{pal['tint']};border-color:{pal['amber']};color:{pal['fg']};
             }}
             QPushButton:pressed {{
-                background:{t['border']};border-color:{t['accent']};
+                background:{pal['soft']};border-color:{pal['amber']};
             }}
             QPushButton:checked {{
-                background:{t['hover']};border-color:{t['accent']};color:{t['accent']};
+                background:{pal['ink_bg']};color:{pal['ink_fg']};border-color:{pal['ink_bg']};
             }}
         """)
     button.setCursor(Qt.PointingHandCursor)
     button.setAutoDefault(False)
 
 
-def settings_scrollbar_style(theme):
+def settings_scrollbar_style(theme_or_name):
+    if isinstance(theme_or_name, str):
+        pal = editorial_palette(theme_or_name)
+        border, accent = pal['border'], pal['amber']
+    else:
+        border, accent = theme_or_name['border'], theme_or_name['accent']
     return f'''
-        QScrollBar:vertical {{background:transparent;width:8px;margin:2px 1px;}}
-        QScrollBar::handle:vertical {{background:{theme['border']};min-height:24px;border-radius:3px;}}
-        QScrollBar::handle:vertical:hover {{background:{theme['accent']};}}
+        QScrollBar:vertical {{background:transparent;width:6px;margin:2px 1px;}}
+        QScrollBar::handle:vertical {{background:{border};min-height:24px;border-radius:3px;}}
+        QScrollBar::handle:vertical:hover {{background:{accent};}}
         QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {{height:0;border:none;}}
         QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical {{background:transparent;}}
-        QScrollBar:horizontal {{background:transparent;height:8px;margin:1px 2px;}}
-        QScrollBar::handle:horizontal {{background:{theme['border']};min-width:24px;border-radius:3px;}}
-        QScrollBar::handle:horizontal:hover {{background:{theme['accent']};}}
+        QScrollBar:horizontal {{background:transparent;height:6px;margin:1px 2px;}}
+        QScrollBar::handle:horizontal {{background:{border};min-width:24px;border-radius:3px;}}
+        QScrollBar::handle:horizontal:hover {{background:{accent};}}
         QScrollBar::add-line:horizontal,QScrollBar::sub-line:horizontal {{width:0;border:none;}}
         QScrollBar::add-page:horizontal,QScrollBar::sub-page:horizontal {{background:transparent;}}
     '''
 
 
 def style(host):
-    t = host.theme
-    accent_c = QColor(t['accent'])
-    sel_bg = f"rgba({accent_c.red()},{accent_c.green()},{accent_c.blue()},42)"
-    divider_c = QColor(t['card_border'])
-    soft_div = f"rgba({divider_c.red()},{divider_c.green()},{divider_c.blue()},165)"
+    pal = editorial_palette(host.theme_name)
     return f"""
-        QDialog {{background:transparent;color:{t['fg']};border:none;}}
-        QFrame#settingsCard {{
-            background:{t['paper']};border:1px solid {t['card_border']};border-radius:8px;
+        QDialog {{background:transparent;color:{pal['fg']};border:none;}}
+        QFrame#editorialDivider {{background:{pal['soft']};border:none;}}
+        QFrame#sizeRuler {{
+            background:{pal['tint']};border:1px solid {pal['border']};border-radius:7px;
         }}
-        QFrame#rowDivider {{background:{soft_div};border:none;}}
-        QFrame#sectionDivider {{background:{soft_div};border:none;}}
-        QFrame#segmentedTrack {{
-            background:{t['hover']};border:1px solid {t['card_border']};border-radius:6px;
-        }}
-        QLabel {{background:transparent;color:{t['fg']};}}
+        QLabel {{background:transparent;color:{pal['fg']};}}
         QLineEdit {{
-            background:{t['paper']};color:{t['fg']};
-            border:1px solid {t['border']};border-radius:6px;padding:4px 8px;
-            selection-background-color:{t['accent']};selection-color:{t['on_accent']};
+            background:{pal['surface']};color:{pal['fg']};
+            border:1px solid {pal['border']};border-radius:7px;padding:5px 10px;
+            selection-background-color:{pal['amber']};selection-color:#FFFFFF;
         }}
-        QLineEdit:focus {{border-color:{t['accent']};}}
+        QLineEdit:focus {{border:1.3px solid {pal['amber']};}}
         QComboBox {{
-            background:{t['item']};color:{t['fg']};
-            border:1px solid {t['border']};border-radius:6px;padding:3px 24px 3px 8px;
-            selection-background-color:{t['accent']};selection-color:{t['on_accent']};
+            background:{pal['surface']};color:{pal['fg']};
+            border:1px solid {pal['border']};border-radius:7px;padding:4px 26px 4px 10px;
+            selection-background-color:{pal['amber']};selection-color:#FFFFFF;
         }}
-        QComboBox:hover {{border-color:{t['accent']};}}
-        QComboBox:focus {{border-color:{t['accent']};}}
-        QComboBox::drop-down {{border:none;width:22px;background:transparent;}}
+        QComboBox:hover {{border-color:{pal['amber']};}}
+        QComboBox:focus {{border-color:{pal['amber']};}}
+        QComboBox::drop-down {{border:none;width:24px;background:transparent;}}
         QComboBox::down-arrow {{image:none;}}
-        QComboBox QAbstractItemView {{
-            background:{t['paper']};color:{t['fg']};
-            selection-background-color:{sel_bg};selection-color:{t['fg']};
-        }}
         QPushButton {{
-            background:transparent;color:{t['fg']};
-            border:none;border-radius:4px;padding:3px 6px;
+            background:transparent;color:{pal['fg']};
+            border:none;border-radius:6px;padding:3px 6px;
         }}
-        QPushButton:hover {{background:{t['border']};}}
-        QPushButton:checked {{background:{t['accent']};color:{t['on_accent']};}}
-        QPushButton#segButton {{
-            background:transparent;color:{t['sub']};
-            border:none;border-radius:4px;padding:2px 6px;
+        QPushButton#rulerSize {{
+            background:transparent;color:{pal['sub']};
+            border:1px solid transparent;border-radius:5px;padding:0;
         }}
-        QPushButton#segButton:hover {{color:{t['fg']};background:rgba(128,128,128,22);}}
-        QPushButton#segButton:checked {{
-            background:{t['accent']};color:{t['on_accent']};
+        QPushButton#rulerSize:hover {{color:{pal['fg']};background:rgba(128,128,128,18);}}
+        QPushButton#rulerSize:checked {{
+            background:{pal['surface']};color:{pal['fg']};
+            border:1px solid {pal['border']};
         }}
-        QScrollBar:vertical {{background:transparent;width:8px;margin:2px 1px;}}
-        QScrollBar::handle:vertical {{background:{t['border']};min-height:24px;border-radius:3px;}}
-        QScrollBar::handle:vertical:hover {{background:{t['accent']};}}
-        QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {{height:0;border:none;}}
-        QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical {{background:transparent;}}
-        QSlider::groove:horizontal {{height:4px;background:{t['border']};border-radius:2px;}}
-        QSlider::sub-page:horizontal {{background:{t['accent']};border-radius:2px;}}
+        QPushButton#amberLink {{
+            background:transparent;color:{pal['amber']};
+            border:none;padding:2px 4px;
+        }}
+        QPushButton#amberLink:hover {{color:{pal['fg']};}}
+        QSlider::groove:horizontal {{height:3.5px;background:{pal['soft']};border-radius:1.75px;}}
+        QSlider::sub-page:horizontal {{background:{pal['amber']};border-radius:1.75px;}}
         QSlider::handle:horizontal {{
             width:14px;height:14px;background:#FFFFFF;
-            border:2px solid {t['accent']};margin:-6px 0;border-radius:7px;
+            border:1.8px solid {pal['amber']};margin:-6px 0;border-radius:7px;
         }}
-        QSlider::handle:horizontal:hover {{background:{t['paper']};}}
+        QSlider::handle:horizontal:hover {{background:{pal['bg']};}}
     """
 
 
@@ -159,10 +163,11 @@ def place(dialog, host):
 
 
 class ClassicDialog(QDialog):
-    """Rounded warm-paper owned window with soft rise fade and draggable header."""
-    def __init__(self, host):
+    """Editorial Paper rounded owned window with soft rise fade and draggable top."""
+    def __init__(self, host, *, surface_bg=False):
         super().__init__(host)
         self.host = host
+        self._surface_bg = surface_bg
         self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setWindowModality(Qt.WindowModality.NonModal)
@@ -185,16 +190,17 @@ class ClassicDialog(QDialog):
         self.close_button.clicked.connect(self.reject)
 
     def paintEvent(self, event):
+        pal = editorial_palette(self.host.theme_name)
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         path = QPainterPath()
-        path.addRoundedRect(rect, 9.0, 9.0)
+        path.addRoundedRect(rect, 12.0, 12.0)
         p.setCompositionMode(QPainter.CompositionMode_Source)
         p.fillRect(self.rect(), Qt.transparent)
-        p.fillPath(path, QColor(self.theme['bg']))
+        p.fillPath(path, QColor(pal['surface'] if self._surface_bg else pal['bg']))
         p.setCompositionMode(QPainter.CompositionMode_SourceOver)
-        p.setPen(QPen(QColor(self.theme['border']), 1.0))
+        p.setPen(QPen(QColor(pal['border']), 1.0))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(path)
 
@@ -268,11 +274,11 @@ class ClassicDialog(QDialog):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.close_button.move(self.width() - 34, 10)
+        self.close_button.move(self.width() - 36, 13)
         self.close_button.raise_()
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton and event.position().y() < 40:
+        if event.button() == Qt.MouseButton.LeftButton and event.position().y() < 44:
             self._drag_origin = event.globalPosition().toPoint() - self.pos()
         else:
             super().mousePressEvent(event)
@@ -294,45 +300,93 @@ class ClassicDialog(QDialog):
             widget.setFont(font)
 
 
-class ClassicAddDialog(ClassicDialog):
+class _CircleGlyph(QWidget):
     def __init__(self, host):
-        super().__init__(host)
+        super().__init__()
+        self.host = host
+        self.setFixedSize(18, 24)
+
+    def paintEvent(self, event):
+        pal = editorial_palette(self.host.theme_name)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(1.5, (self.height() - 15.0) / 2.0, 15.0, 15.0)
+        p.setPen(QPen(QColor(pal['amber']), 1.8))
+        p.setBrush(rgba(pal['amber'], 0.14))
+        p.drawEllipse(r)
+
+
+class ClassicAddDialog(ClassicDialog):
+    """Things-3-inspired floating paper quick-add card: zero header chrome."""
+    def __init__(self, host):
+        super().__init__(host, surface_bg=True)
         self.setWindowFlag(Qt.WindowType.Tool, True)
         self.host = host
         self.setWindowTitle('新建待办')
-        self.setFont(native_font(host.font_family, host.font_size))
-        self.setStyleSheet(style(host))
-        self.setFixedWidth(DIALOG_WIDTH)
+        self.setFixedWidth(EDITORIAL_ADD_WIDTH)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 11, 14, 12)
-        layout.setSpacing(8)
-        self.heading = heading = QLabel('新建待办')
-        layout.addWidget(heading)
+        layout.setContentsMargins(18, 16, 18, 12)
+        layout.setSpacing(10)
+
+        input_row = QHBoxLayout()
+        input_row.setContentsMargins(0, 0, 26, 4)
+        input_row.setSpacing(10)
+        self.circle = _CircleGlyph(host)
+        input_row.addWidget(self.circle, 0, Qt.AlignVCenter)
         self.entry = QLineEdit()
-        self.entry.setPlaceholderText('写下待办事项…')
-        self.entry.setFont(native_font(host.font_family, host.font_size + 1))
+        self.entry.setPlaceholderText('写下新的待办事项…')
         self.entry.returnPressed.connect(self.accept)
-        layout.addWidget(self.entry)
-        self.hint = hint = QLabel('回车添加 · Esc 取消')
-        hint.setStyleSheet(f"color:{host.theme['sub']};")
-        layout.addWidget(hint)
+        input_row.addWidget(self.entry, 1)
+        layout.addLayout(input_row)
+        layout.addSpacing(8)
+
         self.error = QLabel()
         self.error.setWordWrap(True)
         self.error.hide()
         layout.addWidget(self.error)
+
+        divider = QFrame()
+        divider.setObjectName('editorialDivider')
+        divider.setFixedHeight(1)
+        layout.addWidget(divider)
+
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, 2, 0, 0)
+        footer.setSpacing(8)
+        self.hint = QLabel('Enter 添加 · Esc 取消')
+        footer.addWidget(self.hint)
+        footer.addStretch()
+        self.submit_button = QPushButton('添加')
+        self.submit_button.clicked.connect(self.accept)
+        footer.addWidget(self.submit_button)
+        layout.addLayout(footer)
+
         self.refresh()
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.entry.setFocus()
 
     def refresh(self):
+        pal = editorial_palette(self.host.theme_name)
         self.setStyleSheet(style(self.host))
-        self.apply_fonts()
-        apply_dialog_title(self.heading, self.host)
-        self.entry.setFixedHeight(max(30, field_height(self.host) + 6))
-        self.hint.setStyleSheet(f"color:{self.host.theme['sub']};background:transparent;")
-        self.hint.setFont(native_font(self.host.font_family, max(8, self.host.font_size - 2)))
-        self.hint.setFixedHeight(self.hint.fontMetrics().height() + 4)
-        self.error.setStyleSheet('color:#C34C41;background:transparent;')
+        entry_font = native_font(self.host.font_family, max(10, self.host.font_size))
+        sub_font = native_font(self.host.font_family, max(8, self.host.font_size - 2))
+        btn_font = native_font(self.host.font_family, max(8, self.host.font_size - 1))
+        self.entry.setFont(entry_font)
+        self.entry.setStyleSheet(
+            f"QLineEdit {{background:transparent;color:{pal['fg']};border:none;padding:2px 0;"
+            f"selection-background-color:{pal['amber']};selection-color:#FFFFFF;}}"
+        )
+        self.entry.setFixedHeight(max(28, QFontMetrics(entry_font).height() + 8))
+        self.hint.setFont(sub_font)
+        self.hint.setStyleSheet(f"color:{pal['sub']};background:transparent;")
+        self.submit_button.setFont(btn_font)
+        apply_settings_action(self.submit_button, self.host, primary=True)
+        self.submit_button.setFixedHeight(28)
+        self.submit_button.setMinimumWidth(62)
+        self.error.setFont(sub_font)
+        self.error.setStyleSheet(f"color:{pal['err']};background:transparent;")
+        self.circle.update()
+        self.update()
         self.adjustSize()
 
     def accept(self):
@@ -347,6 +401,7 @@ class ClassicAddDialog(ClassicDialog):
         except (OSError, ValueError) as error:
             self.error.setText(str(error))
             self.error.show()
+            self.adjustSize()
             return
         self.host.auto_slots()
         self.host.rebuild()
@@ -365,20 +420,20 @@ class SpacedDropdownDelegate(QStyledItemDelegate):
     def paint(self, painter, option, index):
         picker = self.parent()
         host = getattr(picker.window(), 'host', None)
-        theme = host.theme if host else THEMES['亮色']
+        pal = editorial_palette(host.theme_name if host else '亮色')
         selected = bool(option.state & QStyle.State_Selected)
         painter.save()
         painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
         painter.setClipRect(option.rect)
-        painter.fillRect(option.rect, QColor(theme['paper']))
+        painter.fillRect(option.rect, QColor(pal['surface']))
         if selected:
-            pill = QRectF(option.rect).adjusted(3, 1.5, -3, -1.5)
+            pill = QRectF(option.rect).adjusted(4, 1.5, -4, -1.5)
             painter.setPen(Qt.NoPen)
-            painter.setBrush(rgba(theme['accent'], 0.22))
-            painter.drawRoundedRect(pill, 4, 4)
+            painter.setBrush(QColor(pal['tint']))
+            painter.drawRoundedRect(pill, 5, 5)
         painter.setFont(option.font)
-        painter.setPen(QColor(theme['fg']))
-        rect = option.rect.adjusted(9, 0, -9, 0)
+        painter.setPen(QColor(pal['fg']))
+        rect = option.rect.adjusted(10, 0, -10, 0)
         text = QFontMetrics(option.font).elidedText(str(index.data() or ''), Qt.ElideRight, max(0, rect.width()))
         painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter, text)
         painter.restore()
@@ -387,8 +442,8 @@ class SpacedDropdownDelegate(QStyledItemDelegate):
         hint = super().sizeHint(option, index)
         picker = self.parent()
         host = getattr(picker.window(), 'host', None)
-        baseline = native_font(host.font_family, host.font_size) if host else picker.font()
-        return QSize(hint.width(), spaced(QFontMetrics(baseline).height() + 3))
+        baseline = native_font(host.font_family, max(8, host.font_size - 1)) if host else picker.font()
+        return QSize(hint.width(), spaced(QFontMetrics(baseline).height() + 4))
 
 
 class PopupDismissFilter(QObject):
@@ -404,10 +459,9 @@ class PopupDismissFilter(QObject):
 
 
 class DropdownFrame(QFrame):
-    """Paint a crisp border around the popup list."""
     def __init__(self, *args):
         super().__init__(*args)
-        self.border_color = QColor(THEMES['亮色']['border'])
+        self.border_color = QColor('#DED9CE')
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -461,7 +515,7 @@ class FontFamilyPicker(QComboBox):
         self._list_viewport = self.popup_view.viewport()
         self.dropdown.setProperty('settingsPopup', True)
         layout = QVBoxLayout(self.dropdown)
-        layout.setContentsMargins(1, 2, 1, 2)
+        layout.setContentsMargins(1, 3, 1, 3)
         layout.setSpacing(0)
         layout.addWidget(self.popup_view)
         self.popup_view.window().installEventFilter(self)
@@ -519,9 +573,9 @@ class FontFamilyPicker(QComboBox):
         popup.setCursor(Qt.CursorShape.ArrowCursor)
         palette = popup.palette()
         host = getattr(self.window(), 'host', None)
-        theme = host.theme if host else THEMES['亮色']
-        popup.border_color = QColor(theme['border'])
-        color = QColor(theme['paper'])
+        pal = editorial_palette(host.theme_name if host else '亮色')
+        popup.border_color = QColor(pal['border'])
+        color = QColor(pal['surface'])
         palette.setColor(QPalette.ColorRole.Window, color)
         palette.setColor(QPalette.ColorRole.Base, color)
         for widget in (popup, self.popup_view, self.popup_view.viewport()):
@@ -529,7 +583,7 @@ class FontFamilyPicker(QComboBox):
             widget.setAutoFillBackground(True)
         self.popup_view.setFont(self.font())
         self.popup_view.viewport().setFont(self.font())
-        self.popup_view.verticalScrollBar().setStyleSheet(settings_scrollbar_style(theme))
+        self.popup_view.verticalScrollBar().setStyleSheet(settings_scrollbar_style(host.theme_name if host else '亮色'))
         continuing = popup.isVisible() and self._popup_closing
         self._popup_closing = False
         self.popup_open = True
@@ -547,12 +601,12 @@ class FontFamilyPicker(QComboBox):
 
     def prepare_popup(self):
         area = self.screen().availableGeometry()
-        origin = self.mapToGlobal(QPoint(0, self.height() + 2))
+        origin = self.mapToGlobal(QPoint(0, self.height() + 3))
         self.popup_view.doItemsLayout()
-        height = min(sum(max(1, self.popup_view.sizeHintForRow(i)) for i in range(min(8, self.count()))) + 6, area.height())
+        height = min(sum(max(1, self.popup_view.sizeHintForRow(i)) for i in range(min(8, self.count()))) + 8, area.height())
         popup_y = origin.y()
         if popup_y + height > area.bottom() + 1:
-            popup_y = max(area.top(), self.mapToGlobal(QPoint()).y() - height - 2)
+            popup_y = max(area.top(), self.mapToGlobal(QPoint()).y() - height - 3)
         self._popup_above = popup_y < origin.y()
         self.dropdown.setFixedSize(self.width(), height)
         self.dropdown.layout().activate()
@@ -740,172 +794,236 @@ class FontFamilyPicker(QComboBox):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         host = getattr(self.window(), 'host', None)
-        theme = host.theme if host else THEMES['亮色']
-        color = theme['accent'] if self.arrow_hovered() else theme['sub']
-        painter.setPen(QPen(QColor(color), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        x, y = self.width() - 12, self.height() / 2
+        pal = editorial_palette(host.theme_name if host else '亮色')
+        color = pal['amber'] if self.arrow_hovered() else pal['sub']
+        painter.setPen(QPen(QColor(color), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        x, y = self.width() - 13, self.height() / 2
         painter.drawLine(QPointF(x - 3, y - 1.5), QPointF(x, y + 1.5))
         painter.drawLine(QPointF(x, y + 1.5), QPointF(x + 3, y - 1.5))
 
 
+class ThemeThumbnailCard(QAbstractButton):
+    """Visual miniature paper swatch for intuitive Light / Dark theme selection."""
+    def __init__(self, host, theme_name, title):
+        super().__init__()
+        self.host = host
+        self.theme_key = theme_name
+        self.title = title
+        self._hovered = False
+        self.setCheckable(True)
+        self.setFixedHeight(70)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAccessibleName(title)
+        self.setMouseTracking(True)
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        pal = editorial_palette(self.host.theme_name)
+        is_light = (self.theme_key == '亮色')
+        c_bg = '#FAF8F3' if is_light else '#23262B'
+        c_card = '#FFFFFF' if is_light else '#2E333A'
+        c_line = '#DDD7CB' if is_light else '#434A54'
+        c_text = '#2B2925' if is_light else '#E2DFD7'
+        active = self.isChecked()
+
+        p = QPainter(self)
+        p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
+        rect = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
+        border_c = pal['amber'] if active else (pal['sub'] if self._hovered else pal['border'])
+        p.setPen(QPen(QColor(border_c), 1.6 if active else 1.0))
+        p.setBrush(QColor(c_bg))
+        p.drawRoundedRect(rect, 8.0, 8.0)
+
+        # Mini paper card preview bars
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(c_card))
+        p.drawRoundedRect(QRectF(10, 10, self.width() - 20, 14), 3, 3)
+        p.drawRoundedRect(QRectF(10, 28, max(20, self.width() - 36), 11), 3, 3)
+        p.setBrush(QColor(pal['amber']))
+        p.drawEllipse(QRectF(14, 14, 6, 6))
+        p.setBrush(QColor(c_line))
+        p.drawRoundedRect(QRectF(24, 15, max(12, self.width() - 46), 4), 2, 2)
+        p.drawRoundedRect(QRectF(14, 31.5, max(12, self.width() - 54), 4), 2, 2)
+
+        # Caption + active indicator dot
+        p.setFont(native_font(self.host.font_family, max(8, self.host.font_size - 2)))
+        p.setPen(QColor(c_text))
+        p.drawText(QRectF(10, 45, self.width() - 26, 20), Qt.AlignLeft | Qt.AlignVCenter, self.title)
+        if active:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(pal['amber']))
+            p.drawEllipse(QRectF(self.width() - 18, 51.5, 7, 7))
+
+
 class ClassicSettings(ClassicDialog):
+    """Editorial Paper preferences: visual theme swatches, Apple-Books-style ruler, open rows."""
     def __init__(self, host):
         super().__init__(host)
         self.setWindowFlag(Qt.WindowType.Tool, True)
         self.host = host
-        self.setWindowTitle('设置')
-        self.setFixedWidth(DIALOG_WIDTH)
-        self.body = QVBoxLayout(self)
-        self.body.setContentsMargins(14, 11, 14, 14)
-        self.body.setSpacing(8)
-        self.title_label = QLabel('设置')
-        self.body.addWidget(self.title_label)
-        self.rows = []
-        self.groups = []
-        self.labels = []
-        card = QFrame()
-        card.setObjectName('settingsCard')
-        self._card_layout = QVBoxLayout(card)
-        self._card_layout.setContentsMargins(10, 4, 10, 4)
-        self._card_layout.setSpacing(0)
-        self.body.addWidget(card)
-        self.theme_buttons = {}
-        self.size_buttons = {}
-        self.error = QLabel()
-        self.error.setWordWrap(True)
-        self.error.hide()
+        self.setWindowTitle('偏好设置')
+        self.setFixedWidth(EDITORIAL_SETTINGS_WIDTH)
 
-        row = self.row('透明度')
+        self.body = QVBoxLayout(self)
+        self.body.setContentsMargins(20, 14, 20, 16)
+        self.body.setSpacing(10)
+
+        self.title_label = QLabel('偏好设置')
+        self.body.addWidget(self.title_label)
+
+        # 1. Visual Theme Swatches
+        self.theme_caption = QLabel('主题纸面')
+        self.body.addWidget(self.theme_caption)
+        theme_row = QHBoxLayout()
+        theme_row.setContentsMargins(0, 0, 0, 0)
+        theme_row.setSpacing(12)
+        self.theme_buttons = {}
+        for key, label in (('亮色', '亮色纸面'), ('暗色', '暗色石板')):
+            card = ThemeThumbnailCard(host, key, label)
+            card.clicked.connect(lambda checked=False, value=key: self.setting('theme_name', value))
+            theme_row.addWidget(card, 1)
+            self.theme_buttons[key] = card
+        self.body.addLayout(theme_row)
+
+        # 2. Opacity full-width slim slider
+        op_head = QHBoxLayout()
+        op_head.setContentsMargins(0, 4, 0, 0)
+        self.op_label = QLabel('窗口透明度')
+        self.percent = QLabel(f'{host.opacity}%')
+        self.percent.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        op_head.addWidget(self.op_label)
+        op_head.addStretch()
+        op_head.addWidget(self.percent)
+        self.body.addLayout(op_head)
+
         self.opacity = QSlider(Qt.Orientation.Horizontal)
         self.opacity.setRange(0, 100)
         self.opacity.setValue(host.opacity)
-        self.percent = QLabel(f'{host.opacity}%')
-        self.percent.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.percent.setMinimumWidth(36)
-        row.addWidget(self.opacity, 1)
-        row.addWidget(self.percent)
         self.opacity.valueChanged.connect(self.change_opacity)
+        self.body.addWidget(self.opacity)
 
-        row = self.row('主题')
-        row.addStretch()
-        theme_track = QFrame()
-        theme_track.setObjectName('segmentedTrack')
-        theme_box = QHBoxLayout(theme_track)
-        theme_box.setContentsMargins(2, 2, 2, 2)
-        theme_box.setSpacing(2)
-        for name in reversed(THEMES):
-            button = QPushButton(name)
-            button.setObjectName('segButton')
-            button.setCheckable(True)
-            button.setAutoDefault(False)
-            button.clicked.connect(lambda checked=False, value=name: self.setting('theme_name', value))
-            theme_box.addWidget(button)
-            self.theme_buttons[name] = button
-        row.addWidget(theme_track)
+        self._add_divider()
 
-        row = self.row('字体')
+        # 3. Typography section
+        self.type_caption = QLabel('正文排印')
+        self.body.addWidget(self.type_caption)
+
         self.font_picker = FontFamilyPicker()
         self.font_picker.setMinimumContentsLength(1)
         self.font_picker.activated.connect(lambda index: self.setting('font_family', self.font_picker.itemData(index)))
-        row.addWidget(self.font_picker, 1)
+        self.body.addWidget(self.font_picker)
 
-        row = self.row('字号')
+        ruler_row = QHBoxLayout()
+        ruler_row.setContentsMargins(0, 0, 0, 0)
+        ruler_row.setSpacing(8)
         size_track = QFrame()
-        size_track.setObjectName('segmentedTrack')
+        size_track.setObjectName('sizeRuler')
         size_box = QHBoxLayout(size_track)
-        size_box.setContentsMargins(2, 2, 2, 2)
+        size_box.setContentsMargins(3, 3, 3, 3)
         size_box.setSpacing(2)
+        self.size_buttons = {}
         for size in SIZE_CHOICES:
             button = QPushButton(str(size))
-            button.setObjectName('segButton')
+            button.setObjectName('rulerSize')
             button.setCheckable(True)
             button.setAutoDefault(False)
             button.clicked.connect(lambda checked=False, value=size: self.setting('font_size', value))
             self.size_buttons[size] = button
             size_box.addWidget(button, 1)
-        row.addWidget(size_track, 1)
+        ruler_row.addWidget(size_track, 1)
 
-        self.bold = self.switch('加粗', host.font_bold, lambda value: self.setting('font_bold', value))
-        self.topmost = self.switch('始终置顶', host.topmost, lambda value: self.setting('topmost', value))
-        self.autostart = self.switch('开机自启', False if host.testing else get_autostart(), self.change_autostart)
+        self.bold = QPushButton('加粗')
+        self.bold.setCheckable(True)
+        self.bold.setAutoDefault(False)
+        self.bold.setAccessibleName('加粗')
+        self.bold.clicked.connect(lambda checked: self.setting('font_bold', checked))
+        ruler_row.addWidget(self.bold)
+        self.body.addLayout(ruler_row)
 
-        row = self.row('清理')
-        row.addStretch()
-        self.clear = QPushButton('清除已完成事项')
-        self.clear.setAutoDefault(False)
+        self._add_divider()
+
+        # 4. Open behavior switches
+        self.switch_labels = []
+        self.topmost = self._switch_row('窗口始终置顶', host.topmost, lambda value: self.setting('topmost', value))
+        self.autostart = self._switch_row('随系统开机自启', False if host.testing else get_autostart(), self.change_autostart)
+
+        self._add_divider()
+
+        # 5. Clean dual footer actions (no redundant labels!)
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, 2, 0, 0)
+        footer.setSpacing(10)
+        self.clear = QPushButton('清除已完成')
         self.clear.clicked.connect(self.clear_done)
-        row.addWidget(self.clear)
         self.clear_timer = QTimer(self)
         self.clear_timer.setSingleShot(True)
-        self.clear_timer.timeout.connect(lambda: self.clear.setText('清除已完成事项'))
-
-        row = self.row('数据目录')
-        row.addStretch()
-        self.data = QPushButton('打开数据文件夹')
-        self.data.setAutoDefault(False)
+        self.clear_timer.timeout.connect(lambda: self.clear.setText('清除已完成'))
+        self.data = QPushButton('数据文件夹 ↗')
         self.data.clicked.connect(host.open_data_directory)
-        row.addWidget(self.data)
+        footer.addWidget(self.clear, 1)
+        footer.addWidget(self.data, 1)
+        self.body.addLayout(footer)
+
+        self.error = QLabel()
+        self.error.setWordWrap(True)
+        self.error.hide()
         self.body.addWidget(self.error)
         self.refresh()
 
-    def group(self, title):
-        label = QLabel(title)
-        if self.groups:
-            self.body.addSpacing(2)
-        label.setContentsMargins(2, 0, 0, 0)
-        self.body.addWidget(label)
-        self.groups.append(label)
-        card = QFrame()
-        card.setObjectName('settingsCard')
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(10, 4, 10, 4)
-        card_layout.setSpacing(0)
-        self.body.addWidget(card)
-        self._card_layout = card_layout
+    def _add_divider(self):
+        line = QFrame()
+        line.setObjectName('editorialDivider')
+        line.setFixedHeight(1)
+        self.body.addSpacing(2)
+        self.body.addWidget(line)
+        self.body.addSpacing(2)
 
-    def row(self, text):
-        if self._card_layout.count() > 0:
-            divider = QFrame()
-            divider.setObjectName('rowDivider')
-            divider.setFixedHeight(1)
-            self._card_layout.addWidget(divider)
-        container = QWidget()
-        row = QHBoxLayout(container)
-        row.setContentsMargins(0, 4, 0, 4)
-        row.setSpacing(8)
-        self.rows.append(container)
-        label = QLabel(text)
-        row.addWidget(label)
-        self.labels.append(label)
-        controls = QWidget()
-        controls_layout = QHBoxLayout(controls)
-        controls_layout.setContentsMargins(0, 0, 0, 0)
-        controls_layout.setSpacing(6)
-        row.addWidget(controls, 1)
-        self._card_layout.addWidget(container)
-        return controls_layout
-
-    def switch(self, title, initial, callback):
-        row = self.row(title)
+    def _switch_row(self, title, initial, callback):
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 2, 0, 2)
+        lbl = QLabel(title)
+        self.switch_labels.append(lbl)
+        row.addWidget(lbl)
         row.addStretch()
         switch = ClassicSwitch(self.host)
         switch.setAccessibleName(title)
         switch.setChecked(initial)
         switch.clicked.connect(callback)
         row.addWidget(switch)
+        self.body.addLayout(row)
         return switch
 
     def refresh(self):
         host = self.host
+        pal = editorial_palette(host.theme_name)
         self.setStyleSheet(style(host))
         ui_font = native_font(host.font_family, max(8, host.font_size - 1))
+        sub_font = native_font(host.font_family, max(8, host.font_size - 2))
         self.setFont(ui_font)
-        for widget in self.findChildren(QWidget):
-            widget.setFont(ui_font)
-        compact_fields(self, host)
+
         apply_dialog_title(self.title_label, host)
+        for cap in (self.theme_caption, self.type_caption):
+            apply_settings_heading(cap, host)
+        self.op_label.setFont(ui_font)
+        self.op_label.setStyleSheet(f"color:{pal['fg']};background:transparent;")
         self.percent.setFont(ui_font)
-        self.percent.setStyleSheet(f"color:{host.theme['sub']};background:transparent;")
+        self.percent.setStyleSheet(f"color:{pal['sub']};background:transparent;")
+
+        for name, card in self.theme_buttons.items():
+            card.setChecked(name == host.theme_name)
+            card.update()
+
+        self.font_picker.setFont(ui_font)
+        self.font_picker.setFixedHeight(max(30, field_height(host) + 4))
         with QSignalBlocker(self.font_picker):
             index = self.font_picker.findData(host.font_family)
             if index < 0:
@@ -913,44 +1031,37 @@ class ClassicSettings(ClassicDialog):
                 index = self.font_picker.count() - 1
             self.font_picker.setCurrentIndex(index)
             self.font_picker.setToolTip(host.font_family)
-        label_w = QFontMetrics(ui_font).horizontalAdvance('开机自启') + 6
-        for label in self.labels:
-            label.setFixedWidth(label_w)
-        for label in self.groups:
-            apply_settings_heading(label, host)
-        seg_h = max(22, field_height(host) - 2)
-        for name, button in self.theme_buttons.items():
-            button.setChecked(name == host.theme_name)
-            button.setFont(ui_font)
-            button.setFixedHeight(seg_h)
-            button.setMinimumWidth(button.fontMetrics().horizontalAdvance(name) + 18)
+
         for size, button in self.size_buttons.items():
             button.setChecked(size == host.font_size)
             button.setFont(ui_font)
-            button.setMinimumWidth(button.fontMetrics().horizontalAdvance('14') + 6)
-            button.setFixedHeight(seg_h)
+            button.setFixedHeight(24)
+
         self.bold.setChecked(host.font_bold)
+        self.bold.setFont(ui_font)
+        apply_settings_action(self.bold, host)
+        self.bold.setFixedHeight(30)
+        self.bold.setFixedWidth(max(58, self.bold.fontMetrics().horizontalAdvance('加粗') + 26))
+
+        for lbl in self.switch_labels:
+            lbl.setFont(ui_font)
+            lbl.setStyleSheet(f"color:{pal['fg']};background:transparent;")
         self.topmost.setChecked(host.topmost)
+        self.topmost.update()
+        self.autostart.update()
+
         for button in (self.clear, self.data):
-            button.setFont(ui_font)
+            button.setFont(sub_font)
             apply_settings_action(button, host)
-            button.setFixedHeight(max(24, field_height(host)))
+            button.setFixedHeight(30)
+
         for control in [self.opacity, self.font_picker, self.bold, self.topmost, self.autostart,
-                        self.clear, self.data, *self.theme_buttons.values(), *self.size_buttons.values()]:
+                        self.clear, self.data, *self.size_buttons.values()]:
             control.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.error.setStyleSheet('color:#C34C41;background:transparent;')
-        row_height = spaced(max(26, QFontMetrics(ui_font).height() + 9))
-        for row in self.rows:
-            row.setFixedHeight(row_height)
-            layout = row.layout()
-            for i in range(layout.count()):
-                item = layout.itemAt(i)
-                target = item.widget() or item.layout()
-                if target is not None:
-                    layout.setAlignment(target, Qt.AlignVCenter)
-        for widget in self.findChildren(QWidget):
-            if isinstance(widget, ClassicSwitch):
-                widget.parentWidget().layout().setAlignment(widget, Qt.AlignVCenter)
+
+        self.error.setFont(sub_font)
+        self.error.setStyleSheet(f"color:{pal['err']};background:transparent;")
+        self.update()
         self.resize(self.minimumSizeHint())
         self.adjustSize()
 
@@ -978,7 +1089,7 @@ class ClassicSettings(ClassicDialog):
             self.host.change(self.host.store.clear_done, '已清除已完成事项')
             self.host.auto_slots()
             self.host.rebuild()
-            self.clear.setText('清除已完成事项')
+            self.clear.setText('清除已完成')
         else:
-            self.clear.setText('再点一次确认清除')
+            self.clear.setText('再点一次确认')
             self.clear_timer.start(3000)

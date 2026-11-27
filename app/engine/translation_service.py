@@ -36,17 +36,20 @@ def request_text(client, prompt, text, *, temperature=0.1):
         options['max_completion_tokens']=MAX_OUTPUT_TOKENS
         if model.startswith(('gpt-5','gpt-6','o1','o3','o4')):
             if model.startswith(('gpt-5','gpt-6')):
-                options['reasoning_effort']='low' if model.startswith(('gpt-6-astra','gpt-6.1-sol')) else 'none'
+                options['reasoning_effort']='low' if model.startswith(('gpt-6-astra','gpt-6.1-sol','gpt-6.2')) else 'none'
                 if options['reasoning_effort']!='none':options['max_completion_tokens']=32768
         else:options['temperature']=temperature
     else:
         options['max_tokens']=MAX_OUTPUT_TOKENS
         if provider not in ('anthropic','moonshot','xai','zhipu','minimax'):options['temperature']=temperature
         if provider=='anthropic':options['max_tokens']=32768
-        if provider in ('deepseek','doubao'):
+        if provider=='google' and model.startswith('gemini-4'):
+            options['extra_body']={'reasoning_effort':'low'}
+            options['max_tokens']=32768
+        elif provider in ('deepseek','doubao'):
             options['extra_body']={'thinking':{'type':'disabled'}}
         elif provider=='zhipu':
-            if model.startswith('glm-5.3'):
+            if model.startswith(('glm-5.3','glm-5.4')):
                 options['extra_body']={'thinking':{'type':'enabled'},'reasoning_effort':'low'}
                 options['max_tokens']=32768
             else:options['extra_body']={'thinking':{'type':'disabled'}}

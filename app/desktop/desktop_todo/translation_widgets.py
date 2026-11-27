@@ -1,50 +1,273 @@
-"""Small flat widgets shared by the fixed translation area and its modern paper dialogs."""
-from PySide6.QtCore import Qt, QRectF, QEvent, QTimer, QPointF
-from PySide6.QtGui import QPainter, QPen, QIcon, QPixmap, QColor
+"""Editorial Paper widgets shared by the translation workspace and its dialogs."""
+from pathlib import Path
+from PySide6.QtCore import Qt, QRectF, QEvent, QTimer, QPointF, QSize, Signal
+from PySide6.QtGui import QPainter, QPen, QIcon, QPixmap, QColor, QFontMetrics
 from PySide6.QtWidgets import (QLineEdit, QVBoxLayout, QLabel, QFrame, QWidget, QPushButton,
-                               QToolButton, QTableWidget, QLayout)
-from .classic_widgets import rgba, native_font, bold_ui_font
+                               QToolButton, QTableWidget, QListWidget, QListWidgetItem,
+                               QStyledItemDelegate, QAbstractItemView, QAbstractButton, QLayout, QStyle)
+from .classic_widgets import rgba, native_font, editorial_palette
 from .classic_dialogs import (ClassicDialog, FontFamilyPicker, style, apply_dialog_title,
                               apply_settings_heading, apply_settings_action, settings_scrollbar_style)
 from .interaction_motion import spaced, compact_fields, field_height, remove_help_tips
-from .classic_metrics import DIALOG_WIDTH
+
+EDITORIAL_TRANSLATION_WIDTH = 368
+EDITORIAL_KEY_WIDTH = 324
 
 
 class OutputPath(QLineEdit):
+    """Clean editorial path selector showing compact folder name while storing full path."""
+    clicked = Signal()
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.setReadOnly(True)
         self.setAcceptDrops(False)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._hovered = False
+        self._host = None
+
+    def set_host(self, host):
+        self._host = host
 
     def folder_theme(self, theme, action):
-        from .icons import paint_icon
         self.folder_action = action
-        self.folder_icons = []
-        dpr = max(2.0, self.devicePixelRatioF())
-        side = round(18 * dpr)
-        for color in (theme['sub'], theme['accent']):
-            pixmap = QPixmap(side, side)
-            pixmap.setDevicePixelRatio(dpr)
-            pixmap.fill(Qt.transparent)
-            painter = QPainter(pixmap)
-            painter.setRenderHints(QPainter.RenderHint.Antialiasing)
-            paint_icon(painter, 'folder', QRectF(1, 1, 16, 16), color, 1.5)
-            painter.end()
-            self.folder_icons.append(QIcon(pixmap))
-        action.setIcon(self.folder_icons[0])
-        for button in self.findChildren(QToolButton):
-            button.setCursor(Qt.PointingHandCursor)
-            button.installEventFilter(self)
+        action.setVisible(False)
 
-    def eventFilter(self, watched, event):
-        if isinstance(watched, QToolButton) and hasattr(self, 'folder_icons'):
-            if event.type() in (QEvent.Enter, QEvent.Leave):
-                self.folder_action.setIcon(self.folder_icons[int(event.type() == QEvent.Enter)])
-        return super().eventFilter(watched, event)
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def paintEvent(self, event):
+        from .icons import paint_icon
+        host = self._host or getattr(self.window(), 'host', None)
+        pal = editorial_palette(host.theme_name if host else '亮色')
+        p = QPainter(self)
+        p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(QPen(QColor(pal['amber'] if (self._hovered or self.hasFocus()) else pal['border']), 1.0))
+        p.setBrush(QColor(pal['surface']))
+        p.drawRoundedRect(rect, 7.0, 7.0)
+
+        full = self.text().strip()
+        label = Path(full).name or full or '选择目录'
+        p.setFont(self.font())
+        p.setPen(QColor(pal['fg']))
+        text_rect = QRectF(10.0, 0.0, max(10.0, self.width() - 36.0), float(self.height()))
+        elided = QFontMetrics(self.font()).elidedText(label, Qt.ElideRight, int(text_rect.width()))
+        p.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter, elided)
+
+        icon_color = pal['amber'] if self._hovered else pal['sub']
+        paint_icon(p, 'folder', QRectF(self.width() - 24.0, (self.height() - 14.0) / 2.0, 14.0, 14.0), icon_color, 1.4)
+
+
+class ModelStatusCard(QAbstractButton):
+    """Editorial status strip displaying active provider/model and API key state."""
+    def __init__(self, host):
+        super().__init__()
+        self.host = host
+        self._model_title = 'DeepSeek'
+        self._key_saved = False
+        self._hovered = False
+        self.setFixedHeight(48)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAccessibleName('配置翻译模型与密钥')
+        self.setMouseTracking(True)
+
+    def set_status(self, model_title, key_saved):
+        self._model_title = model_title
+        self._key_saved = bool(key_saved)
+        self.update()
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        pal = editorial_palette(self.host.theme_name)
+        p = QPainter(self)
+        p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(QPen(QColor(pal['amber'] if self._hovered else pal['border']), 1.0))
+        p.setBrush(QColor(pal['surface']))
+        p.drawRoundedRect(rect, 8.0, 8.0)
+
+        # Status dot
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(pal['ok'] if self._key_saved else pal['amber']))
+        p.drawEllipse(QRectF(12.0, (self.height() - 7.0) / 2.0, 7.0, 7.0))
+
+        title_font = native_font(self.host.font_family, max(8, self.host.font_size - 1))
+        sub_font = native_font(self.host.font_family, max(8, self.host.font_size - 2))
+
+        action_text = '配置密钥'
+        p.setFont(sub_font)
+        action_w = QFontMetrics(sub_font).horizontalAdvance(action_text) + 18
+        text_w = max(40.0, self.width() - 28.0 - action_w - 10.0)
+
+        p.setFont(title_font)
+        p.setPen(QColor(pal['fg']))
+        elided_title = QFontMetrics(title_font).elidedText(self._model_title, Qt.ElideRight, int(text_w))
+        p.drawText(QRectF(26.0, 6.0, text_w, 19.0), Qt.AlignLeft | Qt.AlignVCenter, elided_title)
+
+        p.setFont(sub_font)
+        p.setPen(QColor(pal['sub']))
+        sub_text = 'API 密钥已配置' if self._key_saved else '尚未配置密钥，点击设置'
+        p.drawText(QRectF(26.0, 25.0, text_w, 16.0), Qt.AlignLeft | Qt.AlignVCenter, sub_text)
+
+        # Right link + chevron
+        p.setPen(QColor(pal['amber']))
+        p.drawText(QRectF(self.width() - action_w - 6.0, 0.0, action_w - 12.0, float(self.height())),
+                   Qt.AlignRight | Qt.AlignVCenter, action_text)
+        p.setPen(QPen(QColor(pal['amber']), 1.35, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        cx, cy = self.width() - 12.0, self.height() / 2.0
+        p.drawLine(QPointF(cx - 1.5, cy - 3.0), QPointF(cx + 1.5, cy))
+        p.drawLine(QPointF(cx + 1.5, cy), QPointF(cx - 1.5, cy + 3.0))
+
+
+class TaskCardDelegate(QStyledItemDelegate):
+    """Modern 2-line editorial task card with status pill and subtle progress bar."""
+    def __init__(self, host, parent=None):
+        super().__init__(parent)
+        self.host = host
+
+    def sizeHint(self, option, index):
+        return QSize(option.rect.width(), 64)
+
+    def paint(self, painter, option, index):
+        data = index.data(Qt.ItemDataRole.UserRole) or {}
+        pal = editorial_palette(self.host.theme_name)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+
+        painter.save()
+        painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
+        card = QRectF(option.rect).adjusted(1.0, 2.0, -1.0, -4.0)
+        border_c = pal['amber'] if selected else (pal['sub'] if hovered else pal['border'])
+        painter.setPen(QPen(QColor(border_c), 1.2 if selected else 1.0))
+        painter.setBrush(QColor(pal['surface']))
+        painter.drawRoundedRect(card, 8.0, 8.0)
+
+        title_font = native_font(self.host.font_family, max(8, self.host.font_size - 1))
+        sub_font = native_font(self.host.font_family, max(8, self.host.font_size - 2))
+
+        badge_text = data.get('badge', '')
+        status = data.get('status', '')
+        painter.setFont(sub_font)
+        badge_w = max(46, QFontMetrics(sub_font).horizontalAdvance(badge_text) + 16)
+        badge_rect = QRectF(card.right() - badge_w - 10.0, card.top() + 9.0, float(badge_w), 19.0)
+        if status == 'running':
+            b_bg, b_fg = pal['amber_soft'], pal['amber']
+        elif status == 'complete':
+            b_bg, b_fg = pal['ok_soft'], pal['ok']
+        elif status in ('failed', 'partial', 'blocked'):
+            b_bg, b_fg = pal['err_soft'], pal['err']
+        else:
+            b_bg, b_fg = pal['tint'], pal['sub']
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(b_bg))
+        painter.drawRoundedRect(badge_rect, 9.5, 9.5)
+        painter.setPen(QColor(b_fg))
+        painter.drawText(badge_rect, Qt.AlignCenter, badge_text)
+
+        # Filename
+        title_w = max(40.0, badge_rect.left() - card.left() - 20.0)
+        painter.setFont(title_font)
+        painter.setPen(QColor(pal['fg']))
+        title = QFontMetrics(title_font).elidedText(data.get('name', ''), Qt.ElideMiddle, int(title_w))
+        painter.drawText(QRectF(card.left() + 12.0, card.top() + 8.0, title_w, 20.0),
+                         Qt.AlignLeft | Qt.AlignVCenter, title)
+
+        # Subtitle (scope + stage)
+        meta_w = max(40.0, card.width() - 24.0)
+        painter.setFont(sub_font)
+        painter.setPen(QColor(pal['sub']))
+        meta = QFontMetrics(sub_font).elidedText(data.get('meta', ''), Qt.ElideRight, int(meta_w))
+        painter.drawText(QRectF(card.left() + 12.0, card.top() + 29.0, meta_w, 16.0),
+                         Qt.AlignLeft | Qt.AlignVCenter, meta)
+
+        # Subtle bottom progress bar for active/paused jobs
+        progress = data.get('progress')
+        if status in ('running', 'queued', 'paused'):
+            bar = QRectF(card.left() + 12.0, card.bottom() - 6.5, max(10.0, card.width() - 24.0), 2.5)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(pal['soft']))
+            painter.drawRoundedRect(bar, 1.25, 1.25)
+            if isinstance(progress, (int, float)) and progress > 0:
+                fill_w = max(5.0, bar.width() * min(1.0, float(progress)))
+                painter.setBrush(QColor(pal['amber'] if status == 'running' else pal['sub']))
+                painter.drawRoundedRect(QRectF(bar.left(), bar.top(), fill_w, bar.height()), 1.25, 1.25)
+        painter.restore()
+
+
+class TaskCardList(QListWidget):
+    """Editorial card feed replacing the legacy grid table in embedded settings."""
+    def __init__(self, host):
+        super().__init__()
+        self.host = host
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setMouseTracking(True)
+        self.setSpacing(0)
+        self.setItemDelegate(TaskCardDelegate(host, self))
+        self.setStyleSheet('QListWidget {background:transparent;border:none;outline:0;}')
+        self.viewport().setAutoFillBackground(False)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.count() == 0:
+            pal = editorial_palette(self.host.theme_name)
+            p = QPainter(self.viewport())
+            p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
+            p.setFont(native_font(self.host.font_family, max(8, self.host.font_size - 2)))
+            p.setPen(QColor(pal['sub']))
+            p.drawText(self.viewport().rect(), Qt.AlignCenter, '暂无翻译记录\n拖入左侧看板即可开始')
+
+    def set_tasks(self, cards_data, selected_id=None):
+        self.blockSignals(True)
+        self.clear()
+        target_row = -1
+        for i, card in enumerate(cards_data):
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, card)
+            item.setToolTip(card.get('tooltip', ''))
+            self.addItem(item)
+            if selected_id and card.get('id') == selected_id:
+                target_row = i
+        if target_row >= 0:
+            self.setCurrentRow(target_row)
+        elif self.count() > 0:
+            self.setCurrentRow(0)
+        self.blockSignals(False)
+        self.viewport().update()
+
+    def selectRow(self, row):
+        if 0 <= row < self.count():
+            self.setCurrentRow(row)
 
 
 class FilledTaskTable(QTableWidget):
-    """Two adjustable dividers; the last column always reaches the right edge."""
+    """Retained for standalone --tasks window compatibility."""
     def __init__(self, *args):
         super().__init__(*args)
         self._fitting_columns = False
@@ -52,8 +275,6 @@ class FilledTaskTable(QTableWidget):
         self.horizontalHeader().sectionResized.connect(self.fit_columns)
         self.viewport().installEventFilter(self)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setShowGrid(False)
-        self.setAlternatingRowColors(False)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -155,118 +376,86 @@ class FinalFormatPicker(FontFamilyPicker):
         painter.end()
 
 
-def _table_and_list_style(t):
-    accent = QColor(t['accent'])
-    sel_bg = f"rgba({accent.red()},{accent.green()},{accent.blue()},38)"
+def _editorial_aux_style(host):
+    pal = editorial_palette(host.theme_name)
     return f"""
-        QWidget#translationAdvanced {{background:transparent;color:{t['fg']};}}
-        QLineEdit#translationOutput {{
-            background:{t['item']};color:{t['fg']};
-            border:1px solid {t['border']};border-radius:6px;padding:3px 6px;
-        }}
-        QLineEdit#translationOutput:hover {{border-color:{t['accent']};}}
-        QToolButton {{border:none;background:transparent;}}
-        QTableWidget {{
-            background:{t['paper']};color:{t['fg']};
-            border:1px solid {t['card_border']};border-radius:7px;
-            selection-background-color:{sel_bg};selection-color:{t['fg']};
-            outline:0;
-        }}
-        QTableWidget::item {{
-            padding:4px 6px;border-bottom:1px solid {t['hover']};
-        }}
-        QTableWidget::item:selected {{
-            background:{sel_bg};color:{t['fg']};
-        }}
-        QHeaderView::section {{
-            background:{t['header']};color:{t['sub']};
-            border:none;border-bottom:1px solid {t['card_border']};
-            padding:5px 6px;
-        }}
-        QPlainTextEdit, QListWidget {{
-            background:{t['paper']};color:{t['fg']};
-            border:1px solid {t['card_border']};border-radius:7px;
+        QWidget#translationAdvanced {{background:transparent;color:{pal['fg']};}}
+        QPlainTextEdit, QListWidget#chapterList {{
+            background:{pal['surface']};color:{pal['fg']};
+            border:1px solid {pal['border']};border-radius:8px;
             padding:6px;
-            selection-background-color:{sel_bg};selection-color:{t['fg']};
+            selection-background-color:{pal['amber_soft']};selection-color:{pal['fg']};
             outline:0;
         }}
-        QListWidget::item {{padding:4px 6px;border-radius:4px;}}
-        QListWidget::item:selected {{background:{sel_bg};color:{t['fg']};}}
+        QListWidget#chapterList::item {{padding:4px 6px;border-radius:4px;}}
+        QListWidget#chapterList::item:selected {{background:{pal['amber_soft']};color:{pal['fg']};}}
     """
 
 
 class TranslationSettings(ClassicDialog):
+    """Editorial Paper translation workbench dialog."""
     def __init__(self, host, panel):
         super().__init__(host)
         self.panel = panel
-        self.setWindowTitle('翻译')
+        self.setWindowTitle('文档翻译')
         self.root = QVBoxLayout(self)
-        self.root.setContentsMargins(14, 11, 14, 14)
-        self.root.setSpacing(8)
-        self.heading = QLabel('翻译')
+        self.root.setContentsMargins(20, 14, 20, 16)
+        self.root.setSpacing(10)
+        self.heading = QLabel('文档翻译')
         self.root.addWidget(self.heading)
         self.root.addWidget(panel.advanced)
         panel.advanced.show()
-        self._columns_initialized = False
         self.refresh()
         self.close_button.raise_()
 
     def refresh(self):
         host = self.host
-        t = host.theme
-        self.setStyleSheet(style(host) + _table_and_list_style(t))
+        pal = editorial_palette(host.theme_name)
+        self.setStyleSheet(style(host) + _editorial_aux_style(host))
         form_font = native_font(host.font_family, max(8, host.font_size - 1))
+        sub_font = native_font(host.font_family, max(8, host.font_size - 2))
         self.setFont(form_font)
-        for widget in self.findChildren(QWidget):
-            widget.setFont(form_font)
-        compact_fields(self, host)
         apply_dialog_title(self.heading, host)
+
+        # Sync live model/key status card
+        self.panel.refresh_model_status_card()
+        self.panel.model_card.update()
+
+        for caption in self.panel.editorial_captions:
+            apply_settings_heading(caption, host)
+        for lbl in self.panel.editorial_switch_labels:
+            lbl.setFont(form_font)
+            lbl.setStyleSheet(f"color:{pal['fg']};background:transparent;")
+        self.panel.repair.update()
+        self.panel.cleanup.update()
+
+        self.panel.output.setFont(form_font)
+        self.panel.output.setFixedHeight(32)
+        self.panel.output.setToolTip(self.panel.output.text())
+        self.panel.language.setFont(form_font)
+        self.panel.language.setFixedHeight(32)
+
         apply_settings_heading(self.panel.task_heading, host)
-        width = max(DIALOG_WIDTH + 32, 348)
-        inner_width = width - 28 - 20
-        label_width = self.fontMetrics().horizontalAdvance('保存位置') + 10
-        control_width = max(140, inner_width - label_width - 10)
-        row_height = spaced(max(26, self.fontMetrics().height() + 9))
-        for label in self.panel.settings_labels[:2]:
-            label.setFixedWidth(label_width)
-        repair_label = self.panel.settings_labels[2]
-        for row in self.panel.settings_rows:
-            row.setFixedHeight(row_height)
-        for control in (self.panel.output, self.panel.language):
-            control.setFixedWidth(control_width)
-            control.setFixedHeight(max(25, field_height(host) + 1))
-        for button in self.panel.advanced.findChildren(QPushButton):
-            button.setFont(form_font)
-            apply_settings_action(button, host)
-            button.setFixedHeight(max(24, field_height(host)))
-        self.panel.key_button.setFixedWidth(self.panel.key_button.fontMetrics().horizontalAdvance('密钥') + 20)
-        self.panel.glossary_button.setFixedWidth(self.panel.glossary_button.fontMetrics().horizontalAdvance('打开术语表') + 22)
-        repair_label.setWordWrap(True)
-        repair_label.setFixedWidth(min(repair_label.fontMetrics().horizontalAdvance(repair_label.text()) + 4,
-                                       max(80, inner_width - self.panel.key_button.width() - self.panel.repair.width() - 18)))
-        self.panel.settings_rows[2].setFixedHeight(max(row_height, repair_label.heightForWidth(repair_label.width()) + 8))
-        self.panel.output.folder_theme(t, self.panel.output_action)
-        self.panel.output.setToolTip('')
-        if not self.panel.output.hasFocus():
-            self.panel.output.setCursorPosition(0)
-        self.panel.table.verticalScrollBar().setStyleSheet(settings_scrollbar_style(t))
-        self.panel.table.horizontalScrollBar().setStyleSheet(settings_scrollbar_style(t))
-        header_font = bold_ui_font(max(8, host.font_size - 1))
-        self.panel.table.setFont(form_font)
-        self.panel.table.viewport().setFont(form_font)
-        self.panel.table.horizontalHeader().setFont(header_font)
-        self.panel.table.horizontalHeader().viewport().setFont(header_font)
-        self.panel.table.verticalHeader().setFont(form_font)
-        for i in range(self.panel.table.columnCount()):
-            self.panel.table.horizontalHeaderItem(i).setFont(header_font)
+        self.panel.glossary_button.setFont(sub_font)
+        self.panel.glossary_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.panel.glossary_button.setStyleSheet(
+            f"QPushButton {{background:transparent;color:{pal['amber']};border:none;padding:2px 4px;}}"
+            f"QPushButton:hover {{color:{pal['fg']};}}"
+        )
+
+        self.panel.table.verticalScrollBar().setStyleSheet(settings_scrollbar_style(host.theme_name))
+        self.panel.table.viewport().update()
+
+        width = EDITORIAL_TRANSLATION_WIDTH
         self.panel.advanced.layout().activate()
         body_height = self.panel.advanced.layout().sizeHint().height()
         self.panel.advanced.setFixedHeight(body_height)
-        self.setFixedSize(width, 11 + self.heading.height() + 8 + body_height + 14)
+        self.setFixedSize(width, 14 + self.heading.height() + 10 + body_height + 16)
         self.root.activate()
-        self.panel.table.fit_columns(reset=not self._columns_initialized)
-        self._columns_initialized = True
         remove_help_tips(self, except_widget=self.panel.table)
+        # Keep full output path visible on hover
+        self.panel.output.setToolTip(self.panel.output.text())
+        self.update()
 
     def sizeHint(self):
         return self.size()
@@ -287,6 +476,7 @@ class TranslationSettings(ClassicDialog):
 
 
 class TranslationAuxiliary(ClassicDialog):
+    """Editorial Paper auxiliary dialogs (API Key, Task Details, EPUB Chapters)."""
     def __init__(self, panel, title, body, width):
         super().__init__(panel.host)
         self.panel = panel
@@ -297,53 +487,54 @@ class TranslationAuxiliary(ClassicDialog):
         self.setWindowModality(Qt.WindowModal)
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.root = QVBoxLayout(self)
-        self.root.setContentsMargins(14, 11, 14, 14)
+        self.root.setContentsMargins(20, 14, 20, 16)
         self.root.setSpacing(10)
         heading = QLabel(title)
         self.root.addWidget(heading)
         self.root.addWidget(body)
         body.show()
-        t = panel.host.theme
-        self.setStyleSheet(style(panel.host) + _table_and_list_style(t))
-        ui_font = native_font(panel.host.font_family, panel.host.font_size)
-        sub_font = native_font(panel.host.font_family, max(8, panel.host.font_size - 1))
-        self.setFont(ui_font)
+        pal = editorial_palette(panel.host.theme_name)
+        self.setStyleSheet(style(panel.host) + _editorial_aux_style(panel.host))
+        form_font = native_font(panel.host.font_family, max(8, panel.host.font_size - 1))
+        sub_font = native_font(panel.host.font_family, max(8, panel.host.font_size - 2))
+        self.setFont(form_font)
         for widget in self.findChildren(QWidget):
-            widget.setFont(ui_font)
-        compact_fields(self, panel.host)
+            widget.setFont(form_font)
         apply_dialog_title(heading, panel.host)
         for lbl in body.findChildren(QLabel):
-            if lbl.objectName() == 'fieldLabel':
+            if lbl.objectName() in ('fieldLabel', 'fieldNote'):
                 lbl.setFont(sub_font)
-                lbl.setStyleSheet(f"color:{t['sub']};background:transparent;")
-            elif lbl.objectName() == 'fieldNote':
-                lbl.setFont(sub_font)
-                lbl.setStyleSheet(f"color:{t['sub']};background:transparent;")
+                lbl.setStyleSheet(f"color:{pal['sub']};background:transparent;")
             elif lbl.objectName() == 'fieldError':
                 lbl.setFont(sub_font)
-                lbl.setStyleSheet('color:#C34C41;background:transparent;')
+                lbl.setStyleSheet(f"color:{pal['err']};background:transparent;")
         for entry in body.findChildren(QLineEdit):
-            entry.setFixedHeight(max(28, field_height(panel.host) + 4))
+            entry.setFont(form_font)
+            entry.setFixedHeight(34)
         for picker in body.findChildren(FontFamilyPicker):
-            picker.setFixedHeight(max(28, field_height(panel.host) + 4))
+            picker.setFont(form_font)
+            picker.setFixedHeight(34)
         for button in body.findChildren(QPushButton):
             is_primary = button.objectName() in ('saveProviderKey', 'applyChapters')
-            button.setFont(sub_font)
-            apply_settings_action(button, panel.host, primary=is_primary)
-            button.setFixedHeight(max(28 if is_primary else 25, field_height(panel.host) + (4 if is_primary else 1)))
-            if button.objectName() == 'taskDetailAction':
-                button.setFixedWidth(button.fontMetrics().horizontalAdvance(button.text()) + 22)
-            elif button.objectName() == 'modelOptions':
-                button.setFixedWidth(button.fontMetrics().horizontalAdvance(button.text()) + 22)
-            elif button.objectName() == 'saveProviderKey':
-                button.setMinimumWidth(button.fontMetrics().horizontalAdvance(button.text()) + 28)
+            is_subtle = button.objectName() == 'modelOptions'
+            button.setFont(sub_font if is_subtle else form_font)
+            apply_settings_action(button, panel.host, primary=is_primary, subtle=is_subtle)
+            if is_primary:
+                button.setFixedHeight(34)
+                button.setMinimumWidth(max(102, button.fontMetrics().horizontalAdvance(button.text()) + 34))
+            elif is_subtle:
+                button.setFixedHeight(24)
+            else:
+                button.setFixedHeight(30)
+                if button.objectName() == 'taskDetailAction':
+                    button.setFixedWidth(button.fontMetrics().horizontalAdvance(button.text()) + 24)
         for edit in body.findChildren(QWidget):
             if hasattr(edit, 'verticalScrollBar'):
-                edit.verticalScrollBar().setStyleSheet(settings_scrollbar_style(t))
+                edit.verticalScrollBar().setStyleSheet(settings_scrollbar_style(panel.host.theme_name))
         if body is getattr(panel, 'details_area', None):
             buttons = [button for button in body.findChildren(QPushButton) if button.objectName() == 'taskDetailAction']
-            width = max(width, sum(button.width() for button in buttons) + max(0, len(buttons) - 1) * 8 + 32)
-        self.setFixedWidth(max(width, DIALOG_WIDTH))
+            width = max(width, sum(button.width() for button in buttons) + max(0, len(buttons) - 1) * 8 + 44)
+        self.setFixedWidth(max(width, EDITORIAL_KEY_WIDTH))
         self.root.setSizeConstraint(QLayout.SetNoConstraint)
         self.refit()
         self.close_button.raise_()
@@ -368,7 +559,11 @@ class TranslationAuxiliary(ClassicDialog):
                 widget = item.widget()
                 if item.spacerItem() is not None:
                     spaces += item.spacerItem().sizeHint().height()
-                if widget is None or widget is exclude or widget.isHidden():
+                if widget is None:
+                    if item.layout() is not None:
+                        rows.append(item.layout().sizeHint().height())
+                    continue
+                if widget is exclude or widget.isHidden():
                     continue
                 hint = widget.heightForWidth(available) if widget.hasHeightForWidth() else widget.sizeHint().height()
                 rows.append(max(widget.minimumHeight(), min(widget.maximumHeight(), hint)))

@@ -1,5 +1,5 @@
 {
-  "verified": "2026-10-31",
+  "verified": "2026-11-27",
   "providers": [
     {
       "id": "deepseek",
@@ -21,11 +21,12 @@
       "id": "openai",
       "name": "GPT",
       "base_url": "https://api.openai.com/v1",
-      "model": "gpt-6.1-sol",
+      "model": "gpt-6.2-sol",
       "env": "OPENAI_API_KEY",
       "docs": "https://developers.openai.com/api/docs/models",
-      "model_name": "GPT-6.1 Sol",
+      "model_name": "GPT-6.2 Sol",
       "previous_models": [
+        "gpt-6.1-sol",
         "gpt-5.4-mini"
       ]
     },
@@ -43,22 +44,25 @@
       "id": "google",
       "name": "Gemini",
       "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-      "model": "gemini-3.8-flash",
+      "model": "gemini-4-hydrogen",
       "env": "GEMINI_API_KEY",
-      "docs": "https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash",
-      "model_name": "Gemini 3.8 Flash",
-      "previous_models": []
+      "docs": "https://ai.google.dev/gemini-api/docs/models/gemini-4-hydrogen",
+      "model_name": "Gemini 4 Hydrogen",
+      "previous_models": [
+        "gemini-3.8-flash"
+      ]
     },
     {
       "id": "qwen",
       "name": "千问",
       "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-      "model": "qwen3.8-flash",
+      "model": "qwen4-max",
       "env": "DASHSCOPE_API_KEY",
       "docs": "https://help.aliyun.com/zh/model-studio/models",
       "note": "默认北京地域；其他地域或业务空间专属域名，请按控制台填写对应接口地址。",
-      "model_name": "Qwen3.8 Flash",
+      "model_name": "Qwen4 Max",
       "previous_models": [
+        "qwen3.8-flash",
         "qwen-plus"
       ]
     },
