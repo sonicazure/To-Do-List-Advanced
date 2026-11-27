@@ -1,5 +1,15 @@
+# Personal data, API keys, local caches and logs (NEVER commit)
+data/
+
+# Embedded portable Python/Qt/ONNX runtime (~300 MB; see config/runtime-packages.json)
+runtime/
+
+# Built launcher binary (rebuild via tools/build-launcher.ps1)
+To-Do List.exe
+
+# Python / OS / Editor artifacts
 __pycache__/
-*.pyc
-build/
-dist/
-*.exe
+*.py[cod]
+*.log
+.DS_Store
+Thumbs.db

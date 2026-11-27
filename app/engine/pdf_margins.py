@@ -1,0 +1,128 @@
+"""Remove publisher stamps and isolated folios before column/footnote analysis."""
+import re
+from collections import Counter
+from statistics import median
+
+NOTICE = re.compile(
+    r'(?i)(?:\bdownloaded (?:from|by)\b|^\s*access provided by\b|'
+    r'^\s*(?:for personal use only|all rights reserved)\b|'
+    r'^\s*(?:copyright[\s©c⃝()]*\d{4}|©\s*\d{4})\b|'
+    r'^\s*this content downloaded from\b|^\s*all use subject to\b|'
+    r'^\s*\d{4}-\d{3}[\dX]/\d{2}/\d{4}-\d{4}\$[\d.]+\s*$)')
+FOLIO = re.compile(r'(?:\d{1,4}|[ivxlcdm]{1,8})[.]?', re.I)
+FOLIO_LABEL = re.compile(r'(?:\d{1,4}\s+[A-Z][^.!?;:]{1,80}|[A-Z][^.!?;:]{1,80}\s{2,}\d{1,4})$')
+RUNNING_HEAD = re.compile(r'(?:\d{1,4}\s+[^\d.!?;:]{3,80}|[^\d.!?;:]{3,80}\s+\d{1,4})$')
+
+
+def _side(row):
+    width = row.get('pw', 0)
+    return width > 0 and (row.get('x1', row['x']) < .075*width or row['x'] > .925*width)
+
+
+def _vertical(row):
+    direction = row.get('dir', (1, 0))
+    height = row.get('y1', row['y']+row['s'])-row['y']
+    width = row.get('x1', row['x'])-row['x']
+    return abs(direction[1]) > .7 or (height > 5*max(1, width) and len(row['t']) > 25)
+
+
+def top_folio_band(rows, body):
+    """Recognize a numbered running head above the first body line, including deep margins."""
+    ordered = sorted((r for r in rows if not _vertical(r)),key=lambda r:(r['y'],r['x']))
+    if not ordered or ordered[0]['y']>.18*ordered[0]['ph']:
+        return []
+    top=ordered[0]
+    band=[r for r in ordered if abs(r['y']-top['y'])<.65*max(r['s'],top['s'])]
+    following=ordered[len(band):]
+    if not following or following[0]['y']-top['y']<1.65*body:
+        return []
+    text=' '.join(r['t'].strip() for r in band)
+    letters=''.join(c for c in text if c.isalpha())
+    prose=next((r for r in following[:5] if len(r['t'])>=38 and not r.get('bold')
+                and sum(c.islower() for c in r['t'])>=15),None)
+    running_style=(prose and letters.isupper() and prose.get('font') and
+                   all(r.get('font')!=prose['font'] and r['s']<.97*body for r in band))
+    if running_style and RUNNING_HEAD.fullmatch(text) and not re.fullmatch(r'(?:CHAPTER|PART|SECTION|BOOK)\s+\d+',text):
+        return band
+    return []
+
+
+def remove_running_margins(pages):
+    """Repeated short margin text needs stable geometry and header/footer evidence.
+
+    Chapter heads are evaluated by their own occurrences, never by a percentage
+    of the full book. Equal-size repeated body lines alone are insufficient.
+    """
+    groups={}
+    for rows in pages:
+        body_rows=[r for r in rows if len(r['t'])>30 and r.get('footnote_top') is None
+                   and .09*r['ph']<r['y']<.85*r['ph'] and not _vertical(r)]
+        body=median(r.get('text_size',r['s']) for r in body_rows) if body_rows else 12
+        for r in rows:
+            top=r['y']<.085*r['ph'];bottom=r['y']>.935*r['ph']
+            if not (top or bottom) or r.get('heading') or _vertical(r):continue
+            text=r['t'].strip()
+            if len(text)>180 or len(text.split())>20:continue
+            small=r.get('text_size',r['s'])<.96*body
+            folio=any(v is not r and FOLIO.fullmatch(v['t'].strip())
+                      and abs(v['y']-r['y'])<max(r['s'],v['s']) for v in rows)
+            if not (small or folio):continue
+            key=re.sub(r'[^a-z\u3400-\u9fff]','',text.casefold())
+            if len(key)<5:continue
+            groups.setdefault((top,key),[]).append(r)
+    removed=set()
+    for values in groups.values():
+        if len({r['p'] for r in values})<2:continue
+        for r in values:
+            peers=[v for v in values if abs(v['y']/v['ph']-r['y']/r['ph'])<=.012
+                   and abs(v.get('text_size',v['s'])-r.get('text_size',r['s']))<=1.5]
+            if len({v['p'] for v in peers})>=2:removed.add(id(r))
+    return [[r for r in rows if id(r) not in removed] for rows in pages]
+
+
+def clean_margins(pages):
+    """Use position and orientation; never blacklist ordinary body mentions of copyright."""
+    counts = Counter()
+    for rows in pages:
+        counts.update({r['t'].strip().casefold() for r in rows if _side(r) and _vertical(r)})
+    result = []
+    for rows in pages:
+        sizes = [r.get('text_size', r['s']) for r in rows
+                 if len(r['t']) > 35 and not _vertical(r) and r['y'] < .9*r['ph']]
+        body = median(sizes) if sizes else 12
+        kept = []
+        for row in rows:
+            text = row['t'].strip()
+            if (_side(row) and _vertical(row)
+                    and (NOTICE.search(text) or counts[text.casefold()] >= 2)):
+                continue
+            # A first-page copyright box may sit beside the abstract, far from the footer.
+            narrow = (row.get('pw', 0) and row.get('x1', row['x'])-row['x'] < .35*row['pw']
+                      and (row['x'] < .12*row['pw'] or row['x'] > .65*row['pw']))
+            at_edge = row['y'] > .92*row['ph'] or row['y'] < .06*row['ph']
+            if NOTICE.search(text) and (at_edge or (narrow and row['s'] < .95*body)):
+                continue
+            kept.append(row)
+        # Native PDFs often extract "176" and "Crate" as separate, widely spaced spans.
+        # Only an isolated lowest baseline containing a bare folio qualifies.
+        bottom = [r for r in kept if r['y'] > .94*r['ph']]
+        removed = {id(r) for r in top_folio_band(kept,body)}
+        for folio in bottom:
+            if not FOLIO.fullmatch(folio['t'].strip()):
+                continue
+            band = [r for r in bottom if abs(r['y']-folio['y']) < .7*max(r['s'], folio['s'])]
+            above = [r for r in kept if r['y'] < min(v['y'] for v in band)-body]
+            isolated = not above or min(v['y'] for v in band)-max(v['y'] for v in above) > 1.6*body
+            short = sum(len(r['t']) for r in band) < 140 and sum(len(r['t'].split()) for r in band) <= 12
+            small = all(r['s'] <= body for r in band)
+            if isolated and short and small:
+                removed.update(id(r) for r in band)
+        # The original text layer can deliver a folio and running head as one line.
+        if len(kept)>=3:
+            *above, last=sorted(kept,key=lambda r:r['y'])
+            if (last['y']>.88*last['ph'] and last.get('text_size',last['s'])<.96*body
+                    and last['y']-above[-1]['y']>1.8*body
+                    and FOLIO_LABEL.fullmatch(last['t'].strip())):
+                removed.add(id(last))
+        result.append([r for r in kept if id(r) not in removed])
+    return remove_running_margins(result)
