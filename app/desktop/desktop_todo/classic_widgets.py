@@ -33,7 +33,7 @@ def _is_high_dpi():
 @lru_cache(maxsize=1)
 def _bold_cjk_family():
     families = _available_families()
-    for candidate in ('Noto Serif SC SemiBold', 'Source Han Serif SC Medium', 'Noto Sans SC Medium', 'DengXian'):
+    for candidate in ('Noto Serif SC', 'Source Han Serif SC', 'STZhongsong', 'DengXian'):
         if candidate in families:
             return candidate
     return 'DengXian'
@@ -46,9 +46,7 @@ def bold_ui_font(size, *, hinting=None):
         font.setPointSizeF(size)
     else:
         font.setPointSize(size)
-    # Standalone SemiBold/Medium family names already encode their stroke weight.
-    if not any(tag in family for tag in ('SemiBold', 'Medium', '60S')):
-        font.setWeight(QFont.Weight.DemiBold)
+    font.setWeight(QFont.Weight.DemiBold if family == 'STZhongsong' else QFont.Weight.Bold)
     font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
     if hinting is None:
         hinting = (QFont.HintingPreference.PreferNoHinting if _is_high_dpi()

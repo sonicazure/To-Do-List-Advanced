@@ -763,14 +763,18 @@ class ClassicSettings(ClassicDialog):
         self.rows = []
         self.groups = []
         self.labels = []
-        self._card_layout = None
+        card = QFrame()
+        card.setObjectName('settingsCard')
+        self._card_layout = QVBoxLayout(card)
+        self._card_layout.setContentsMargins(10, 4, 10, 4)
+        self._card_layout.setSpacing(0)
+        self.body.addWidget(card)
         self.theme_buttons = {}
         self.size_buttons = {}
         self.error = QLabel()
         self.error.setWordWrap(True)
         self.error.hide()
 
-        self.group('外观')
         row = self.row('透明度')
         self.opacity = QSlider(Qt.Orientation.Horizontal)
         self.opacity.setRange(0, 100)
@@ -822,8 +826,6 @@ class ClassicSettings(ClassicDialog):
         row.addWidget(size_track, 1)
 
         self.bold = self.switch('加粗', host.font_bold, lambda value: self.setting('font_bold', value))
-
-        self.group('高级')
         self.topmost = self.switch('始终置顶', host.topmost, lambda value: self.setting('topmost', value))
         self.autostart = self.switch('开机自启', False if host.testing else get_autostart(), self.change_autostart)
 
@@ -896,13 +898,13 @@ class ClassicSettings(ClassicDialog):
     def refresh(self):
         host = self.host
         self.setStyleSheet(style(host))
-        ui_font = native_font(host.font_family, host.font_size)
+        ui_font = native_font(host.font_family, max(8, host.font_size - 1))
         self.setFont(ui_font)
         for widget in self.findChildren(QWidget):
             widget.setFont(ui_font)
         compact_fields(self, host)
         apply_dialog_title(self.title_label, host)
-        self.percent.setFont(native_font(host.font_family, max(8, host.font_size - 1)))
+        self.percent.setFont(ui_font)
         self.percent.setStyleSheet(f"color:{host.theme['sub']};background:transparent;")
         with QSignalBlocker(self.font_picker):
             index = self.font_picker.findData(host.font_family)
@@ -911,37 +913,33 @@ class ClassicSettings(ClassicDialog):
                 index = self.font_picker.count() - 1
             self.font_picker.setCurrentIndex(index)
             self.font_picker.setToolTip(host.font_family)
-        label_w = self.fontMetrics().horizontalAdvance('开机自启') + 4
+        label_w = QFontMetrics(ui_font).horizontalAdvance('开机自启') + 6
         for label in self.labels:
             label.setFixedWidth(label_w)
         for label in self.groups:
             apply_settings_heading(label, host)
         seg_h = max(22, field_height(host) - 2)
-        seg_regular = native_font(host.font_family, max(8, host.font_size - 1))
-        seg_bold = bold_ui_font(max(8, host.font_size - 1))
         for name, button in self.theme_buttons.items():
-            active = (name == host.theme_name)
-            button.setChecked(active)
-            button.setFont(seg_bold if active else seg_regular)
+            button.setChecked(name == host.theme_name)
+            button.setFont(ui_font)
             button.setFixedHeight(seg_h)
             button.setMinimumWidth(button.fontMetrics().horizontalAdvance(name) + 18)
         for size, button in self.size_buttons.items():
-            active = (size == host.font_size)
-            button.setChecked(active)
-            button.setFont(seg_bold if active else seg_regular)
+            button.setChecked(size == host.font_size)
+            button.setFont(ui_font)
             button.setMinimumWidth(button.fontMetrics().horizontalAdvance('14') + 6)
             button.setFixedHeight(seg_h)
         self.bold.setChecked(host.font_bold)
         self.topmost.setChecked(host.topmost)
         for button in (self.clear, self.data):
-            button.setFont(native_font(host.font_family, max(8, host.font_size - 1)))
+            button.setFont(ui_font)
             apply_settings_action(button, host)
             button.setFixedHeight(max(24, field_height(host)))
         for control in [self.opacity, self.font_picker, self.bold, self.topmost, self.autostart,
                         self.clear, self.data, *self.theme_buttons.values(), *self.size_buttons.values()]:
             control.setCursor(Qt.CursorShape.PointingHandCursor)
         self.error.setStyleSheet('color:#C34C41;background:transparent;')
-        row_height = spaced(max(28, self.fontMetrics().height() + 10))
+        row_height = spaced(max(26, QFontMetrics(ui_font).height() + 9))
         for row in self.rows:
             row.setFixedHeight(row_height)
             layout = row.layout()
