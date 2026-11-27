@@ -5,7 +5,7 @@
 ## 2.0.5 磁吸手感修复、高清字体与全面 UI 升级
 
 - 磁吸缩放修复：`classic_app.py` 的 `snap_workspace_height` 移除空白区 `repeat(slot_height)` 虚拟空槽吸附。空白区自由平滑缩放；从下往回收抵达最后一条待办底部时吸附缓冲；继续上推突破阻力后在真实卡片底部逐条磁吸；总条目 ≤ 3 条时全空白区平滑无顿挫。
-- 高清化与字体：`classic_widgets.py` 的 `native_font` 在高分屏改用 `PreferNoHinting`（100% 屏 `PreferVerticalHinting`）并全窗补齐 `TextAntialiasing`；标题采用 `Bodoni MT`（SemiBold 15.5pt），侧边双 Tag 采用 `Segoe UI Variable Small`，默认正文回退优先 `Microsoft YaHei UI`（用户自选字体仍全部保留）。修复保存路径文件夹图标按高分屏 `dpr` 渲染与大图物理像素显示。
+- 高清化与字体：`classic_widgets.py` 的 `native_font` 在高分屏改用 `PreferNoHinting`（100% 屏 `PreferVerticalHinting`）并全窗补齐 `TextAntialiasing`；标题采用 `Bodoni MT`（SemiBold 15.5pt），侧边双 Tag 采用 `Segoe UI Variable Small`，全界面加粗位置（弹窗标题、分组标题、主按钮、分段选中态、表头及待办加粗态）统一采用 `Noto Serif SC SemiBold` 替代微软雅黑加粗，默认正文回退优先 `Microsoft YaHei UI`（用户自选字体仍全部保留）。修复保存路径文件夹图标按高分屏 `dpr` 渲染与大图物理像素显示；统一弹窗操作按钮字号。
 - 动效与交互：侧边双书签改亚像素浮点平移（`OutQuart`、80/90ms 防误触延迟、左侧 4px 圆角与 2px 琥珀金指示条）；抽屉切页改 `260ms OutQuart` 轻纵深过渡；小眼睛收展改 `240ms OutQuart`；待办卡片圆圈首行对齐、点圆圈 0ms 立即完成、3px 微圆角、90ms 柔和悬停、`QPlainTextEdit` 自适应多行编辑、拖拽至上下边缘持续自动滚动；`ClassicSwitch` 新增 120ms 滑块过渡。
 - 弹窗重塑：`ClassicDialog` 升级为 9px 圆角纸面卡片窗口与 4px 上浮淡入；设置、翻译、设置密钥、新建待办及任务详情/章节弹窗统一深墨主标题、次色分组小标题、`settingsCard` 分组卡片、凹槽分段控件、圆角输入框、主次按钮层级与柔和选中态任务表；字体枚举列表进程级缓存。
 - 功能联动：新增 `picture_ocr.py` 与 `translation_helpers.py`。保留贴图画布右键直接锁定/解锁；大图预览新增淡入淡出、页码与缩放比胶囊，顶栏集成离线 RapidOCR（提取文字 / 转为待办）。文档看板统一标题为 `File Translator`，新增 2.5px 琥珀色实时进度条（纯运行时字段不触发写盘）、运行期新完成任务底部通知一键打开译稿、翻译设置新增术语表直达入口。

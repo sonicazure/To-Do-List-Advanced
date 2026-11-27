@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineE
                                QPushButton, QSlider, QComboBox, QWidget, QListView,
                                QAbstractItemView, QProxyStyle, QStyle, QStyleFactory,
                                QApplication, QFrame, QStyledItemDelegate)
-from .classic_widgets import native_font, ClassicSwitch, ClassicIcon, rgba
+from .classic_widgets import native_font, bold_ui_font, ClassicSwitch, ClassicIcon, rgba
 from .classic_metrics import LIST_TOP, DIALOG_WIDTH
 from .constants import SIZE_CHOICES, THEMES
 from .autostart import get_autostart, set_autostart
@@ -23,14 +23,14 @@ def cached_font_families():
 
 
 def apply_dialog_title(label, host):
-    font = native_font(host.font_family, host.font_size + 1, weight=QFont.Weight.DemiBold)
+    font = bold_ui_font(host.font_size + 1)
     label.setFont(font)
     label.setFixedHeight(max(24, label.fontMetrics().height() + 2))
     label.setStyleSheet(f"color:{host.theme['header_fg']};background:transparent;")
 
 
 def apply_settings_heading(label, host):
-    font = native_font(host.font_family, max(8, host.font_size - 1), weight=QFont.Weight.DemiBold)
+    font = bold_ui_font(max(8, host.font_size - 1))
     label.setFont(font)
     label.setFixedHeight(max(18, label.fontMetrics().height() + 2))
     label.setStyleSheet(f"color:{host.theme['sub']};background:transparent;")
@@ -44,7 +44,7 @@ def apply_settings_action(button, host, primary=False):
         button.setStyleSheet(f"""
             QPushButton {{
                 background:{t['accent']};color:{t['on_accent']};
-                border:none;border-radius:6px;padding:5px 14px;font-weight:600;
+                border:none;border-radius:6px;padding:5px 14px;
             }}
             QPushButton:hover {{background:{accent_hover};}}
             QPushButton:pressed {{background:{accent_press};}}
@@ -126,14 +126,14 @@ def style(host):
             border:none;border-radius:4px;padding:3px 6px;
         }}
         QPushButton:hover {{background:{t['border']};}}
-        QPushButton:checked {{background:{t['accent']};color:{t['on_accent']};font-weight:600;}}
+        QPushButton:checked {{background:{t['accent']};color:{t['on_accent']};}}
         QPushButton#segButton {{
             background:transparent;color:{t['sub']};
             border:none;border-radius:4px;padding:2px 6px;
         }}
         QPushButton#segButton:hover {{color:{t['fg']};background:rgba(128,128,128,22);}}
         QPushButton#segButton:checked {{
-            background:{t['accent']};color:{t['on_accent']};font-weight:600;
+            background:{t['accent']};color:{t['on_accent']};
         }}
         QScrollBar:vertical {{background:transparent;width:8px;margin:2px 1px;}}
         QScrollBar::handle:vertical {{background:{t['border']};min-height:24px;border-radius:3px;}}
@@ -917,17 +917,24 @@ class ClassicSettings(ClassicDialog):
         for label in self.groups:
             apply_settings_heading(label, host)
         seg_h = max(22, field_height(host) - 2)
+        seg_regular = native_font(host.font_family, max(8, host.font_size - 1))
+        seg_bold = bold_ui_font(max(8, host.font_size - 1))
         for name, button in self.theme_buttons.items():
-            button.setChecked(name == host.theme_name)
+            active = (name == host.theme_name)
+            button.setChecked(active)
+            button.setFont(seg_bold if active else seg_regular)
             button.setFixedHeight(seg_h)
             button.setMinimumWidth(button.fontMetrics().horizontalAdvance(name) + 18)
         for size, button in self.size_buttons.items():
-            button.setChecked(size == host.font_size)
+            active = (size == host.font_size)
+            button.setChecked(active)
+            button.setFont(seg_bold if active else seg_regular)
             button.setMinimumWidth(button.fontMetrics().horizontalAdvance('14') + 6)
             button.setFixedHeight(seg_h)
         self.bold.setChecked(host.font_bold)
         self.topmost.setChecked(host.topmost)
         for button in (self.clear, self.data):
+            button.setFont(native_font(host.font_family, max(8, host.font_size - 1)))
             apply_settings_action(button, host)
             button.setFixedHeight(max(24, field_height(host)))
         for control in [self.opacity, self.font_picker, self.bold, self.topmost, self.autostart,

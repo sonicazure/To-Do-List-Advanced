@@ -30,7 +30,40 @@ def _is_high_dpi():
     return True
 
 
+@lru_cache(maxsize=1)
+def _bold_cjk_family():
+    families = _available_families()
+    for candidate in ('Noto Serif SC SemiBold', 'Source Han Serif SC Medium', 'Noto Sans SC Medium', 'DengXian'):
+        if candidate in families:
+            return candidate
+    return 'DengXian'
+
+
+def bold_ui_font(size, *, hinting=None):
+    family = _bold_cjk_family()
+    font = QFont(family)
+    if isinstance(size, float):
+        font.setPointSizeF(size)
+    else:
+        font.setPointSize(size)
+    # Standalone SemiBold/Medium family names already encode their stroke weight.
+    if not any(tag in family for tag in ('SemiBold', 'Medium', '60S')):
+        font.setWeight(QFont.Weight.DemiBold)
+    font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+    if hinting is None:
+        hinting = (QFont.HintingPreference.PreferNoHinting if _is_high_dpi()
+                   else QFont.HintingPreference.PreferVerticalHinting)
+    font.setHintingPreference(hinting)
+    return font
+
+
 def native_font(family, size, bold=False, *, hinting=None, weight=None):
+    # Replace harsh synthetic/YaHei bold across the UI with Noto Serif SC SemiBold,
+    # while leaving dedicated Latin display/tag fonts untouched.
+    is_dedicated_latin = family in ('Bodoni MT', 'Sitka Banner', 'Georgia') or family.startswith('Segoe UI Variable')
+    wants_bold = bool(bold) or (weight is not None and weight >= QFont.Weight.DemiBold)
+    if wants_bold and not is_dedicated_latin:
+        return bold_ui_font(size, hinting=hinting)
     font = QFont(family)
     if isinstance(size, float):
         font.setPointSizeF(size)

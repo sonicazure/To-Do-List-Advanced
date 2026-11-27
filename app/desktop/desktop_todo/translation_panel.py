@@ -120,8 +120,9 @@ class TranslationPanel(QDialog):
             self.add_files([str(p) for p in inbox.iterdir() if p.is_file() and p.suffix.lower() in {'.pdf','.epub'}])
 
     def build_standalone(self, root):
+        from .classic_widgets import bold_ui_font
         title = QLabel('拖入文档，确认后开始')
-        title.setStyleSheet('font-size:18px;font-weight:600;')
+        title.setFont(bold_ui_font(14))
         root.addWidget(title)
         hint = QLabel('支持 PDF、EPUB、MD、TXT、DOC、DOCX。关闭此窗口或待办后，任务继续运行。')
         hint.setWordWrap(True)
@@ -172,7 +173,8 @@ class TranslationPanel(QDialog):
         self.sync_options()
         actions = QHBoxLayout()
         self.start_button = QPushButton('开始处理')
-        self.start_button.setStyleSheet('background:#F7A523;color:#302919;padding:8px 20px;border-radius:5px;font-weight:600;')
+        self.start_button.setFont(bold_ui_font(11))
+        self.start_button.setStyleSheet('background:#F7A523;color:#302919;padding:8px 20px;border-radius:5px;')
         self.start_button.clicked.connect(self.submit)
         actions.addWidget(self.start_button)
         actions.addStretch()

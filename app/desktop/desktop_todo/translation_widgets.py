@@ -3,7 +3,7 @@ from PySide6.QtCore import Qt, QRectF, QEvent, QTimer, QPointF
 from PySide6.QtGui import QPainter, QPen, QIcon, QPixmap, QColor
 from PySide6.QtWidgets import (QLineEdit, QVBoxLayout, QLabel, QFrame, QWidget, QPushButton,
                                QToolButton, QTableWidget, QLayout)
-from .classic_widgets import rgba, native_font
+from .classic_widgets import rgba, native_font, bold_ui_font
 from .classic_dialogs import (ClassicDialog, FontFamilyPicker, style, apply_dialog_title,
                               apply_settings_heading, apply_settings_action, settings_scrollbar_style)
 from .interaction_motion import spaced, compact_fields, field_height, remove_help_tips
@@ -179,7 +179,7 @@ def _table_and_list_style(t):
             background:{sel_bg};color:{t['fg']};
         }}
         QHeaderView::section {{
-            background:{t['header']};color:{t['sub']};font-weight:600;
+            background:{t['header']};color:{t['sub']};
             border:none;border-bottom:1px solid {t['card_border']};
             padding:5px 6px;
         }}
@@ -235,7 +235,9 @@ class TranslationSettings(ClassicDialog):
         for control in (self.panel.output, self.panel.language):
             control.setFixedWidth(control_width)
             control.setFixedHeight(max(26, field_height(host) + 2))
+        btn_font = native_font(host.font_family, max(8, host.font_size - 1))
         for button in self.panel.advanced.findChildren(QPushButton):
+            button.setFont(btn_font)
             apply_settings_action(button, host)
             button.setFixedHeight(max(24, field_height(host)))
         self.panel.key_button.setFixedWidth(self.panel.key_button.fontMetrics().horizontalAdvance('密钥') + 20)
@@ -251,13 +253,14 @@ class TranslationSettings(ClassicDialog):
         self.panel.table.verticalScrollBar().setStyleSheet(settings_scrollbar_style(t))
         self.panel.table.horizontalScrollBar().setStyleSheet(settings_scrollbar_style(t))
         table_font = native_font(host.font_family, max(8, host.font_size - 1))
+        header_font = bold_ui_font(max(8, host.font_size - 1))
         self.panel.table.setFont(table_font)
         self.panel.table.viewport().setFont(table_font)
-        self.panel.table.horizontalHeader().setFont(table_font)
-        self.panel.table.horizontalHeader().viewport().setFont(table_font)
+        self.panel.table.horizontalHeader().setFont(header_font)
+        self.panel.table.horizontalHeader().viewport().setFont(header_font)
         self.panel.table.verticalHeader().setFont(table_font)
         for i in range(self.panel.table.columnCount()):
-            self.panel.table.horizontalHeaderItem(i).setFont(table_font)
+            self.panel.table.horizontalHeaderItem(i).setFont(header_font)
         self.panel.advanced.layout().activate()
         body_height = self.panel.advanced.layout().sizeHint().height()
         self.panel.advanced.setFixedHeight(body_height)
@@ -325,11 +328,12 @@ class TranslationAuxiliary(ClassicDialog):
             entry.setFixedHeight(max(28, field_height(panel.host) + 4))
         for picker in body.findChildren(FontFamilyPicker):
             picker.setFixedHeight(max(28, field_height(panel.host) + 4))
+        primary_font = bold_ui_font(panel.host.font_size)
         for button in body.findChildren(QPushButton):
-            button.setFont(ui_font)
             is_primary = button.objectName() in ('saveProviderKey', 'applyChapters')
+            button.setFont(primary_font if is_primary else sub_font)
             apply_settings_action(button, panel.host, primary=is_primary)
-            button.setFixedHeight(max(28 if is_primary else 26, field_height(panel.host) + (4 if is_primary else 2)))
+            button.setFixedHeight(max(28 if is_primary else 25, field_height(panel.host) + (4 if is_primary else 1)))
             if button.objectName() == 'taskDetailAction':
                 button.setFixedWidth(button.fontMetrics().horizontalAdvance(button.text()) + 22)
             elif button.objectName() == 'modelOptions':
