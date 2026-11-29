@@ -26,6 +26,22 @@ def _vertical(row):
     return abs(direction[1]) > .7 or (height > 5*max(1, width) and len(row['t']) > 25)
 
 
+def _ocr_noisy_top_folio(text):
+    """识别扫描页顶因 OCR 畸变产生的页码或纯数字页眉（如 i8oo、i8 o o、ii4 iBoo、1 1 3）。"""
+    s = text.strip()
+    if not s or len(s) > 24:
+        return False
+    compact = re.sub(r'\s+', '', s)
+    if not compact:
+        return False
+    if re.fullmatch(r'[\d\s./-]+', s):
+        return True
+    # 含数字且其余全是易与数字混淆的字母/符号（如 1800 -> i8oo / iBoo / ii4 iBoo）
+    if any(ch.isdigit() for ch in compact) and re.fullmatch(r'[0-9iIlLoOBsS./\-]+', compact):
+        return True
+    return False
+
+
 def top_folio_band(rows, body):
     """Recognize a numbered running head above the first body line, including deep margins."""
     ordered = sorted((r for r in rows if not _vertical(r)),key=lambda r:(r['y'],r['x']))
@@ -34,9 +50,13 @@ def top_folio_band(rows, body):
     top=ordered[0]
     band=[r for r in ordered if abs(r['y']-top['y'])<.65*max(r['s'],top['s'])]
     following=ordered[len(band):]
-    if not following or following[0]['y']-top['y']<1.65*body:
+    if not following or following[0]['y']-top['y']<1.35*body:
         return []
     text=' '.join(r['t'].strip() for r in band)
+    if top['y'] < .10 * top['ph'] and _ocr_noisy_top_folio(text):
+        return band
+    if following[0]['y']-top['y']<1.65*body:
+        return []
     letters=''.join(c for c in text if c.isalpha())
     prose=next((r for r in following[:5] if len(r['t'])>=38 and not r.get('bold')
                 and sum(c.islower() for c in r['t'])>=15),None)
@@ -62,7 +82,8 @@ def remove_running_margins(pages):
             top=r['y']<.085*r['ph'];bottom=r['y']>.935*r['ph']
             if not (top or bottom) or r.get('heading') or _vertical(r):continue
             text=r['t'].strip()
-            if len(text)>180 or len(text.split())>20:continue
+            compact=re.sub(r'\s+','',text)
+            if len(text)>180 or (len(text.split())>20 and len(compact)>120):continue
             small=r.get('text_size',r['s'])<.96*body
             folio=any(v is not r and FOLIO.fullmatch(v['t'].strip())
                       and abs(v['y']-r['y'])<max(r['s'],v['s']) for v in rows)

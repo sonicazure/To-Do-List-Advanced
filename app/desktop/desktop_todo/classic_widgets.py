@@ -346,11 +346,18 @@ class InlineEdit(QPlainTextEdit):
         option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         option.setUseDesignMetrics(False)
         self.document().setDefaultTextOption(option)
+        self._measure = QTextDocument(self)
+        self._measure.setDocumentMargin(0)
+        self._measure.setDefaultTextOption(option)
         self.textChanged.connect(self.card.on_editor_text_changed)
 
     def content_height(self, width):
-        self.document().setTextWidth(max(40, width))
-        return math.ceil(self.document().size().height())
+        # QPlainTextDocumentLayout.documentSize().height() is in line units, not pixels.
+        # Measure with a matching QTextDocument so edit height matches static card height exactly.
+        self._measure.setDefaultFont(self.font())
+        self._measure.setPlainText(self.toPlainText() or ' ')
+        self._measure.setTextWidth(max(40, width))
+        return math.ceil(self._measure.size().height())
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
@@ -436,7 +443,10 @@ class ClassicCard(QWidget):
         self.doc.setDefaultFont(font)
         self.doc.setPlainText(self.task['text'])
         self.setAccessibleName(self.task['text'])
-        self.first_line_height = QFontMetricsF(font).height()
+        fm = QFontMetricsF(font)
+        self.first_line_height = fm.height()
+        # Optical center of first-line glyphs (CJK + Latin) relative to text top.
+        self.first_line_center = fm.ascent() - (fm.capHeight() * 0.48 if fm.capHeight() > 0 else fm.ascent() * 0.38)
         self.check_size = max(16, round((self.host.font_size + 10) * .75))
         self.circle_left = CARD_CIRCLE_LEFT
         self.circle_diameter = self.check_size - 4.44
@@ -455,10 +465,19 @@ class ClassicCard(QWidget):
         self._cached_height = math.ceil(max(self.doc.size().height(), self.check_size)) + 2 * CARD_PADDING_Y
         return self._cached_height
 
+    def _text_origin_y(self):
+        if self.editor is not None:
+            text_width = max(40, self.width() - self.text_left - CARD_RIGHT_SPACE)
+            content_h = self.editor.content_height(text_width)
+        else:
+            content_h = self.doc.size().height()
+        if content_h <= self.first_line_height + 2.0:
+            return (self.height() - content_h) / 2.0
+        return float(CARD_PADDING_Y)
+
     def circle_rect(self):
-        # Align completion circle with the first line of text rather than vertical middle of long cards.
-        first_row_height = max(self.first_line_height, float(self.check_size))
-        center_y = CARD_PADDING_Y + first_row_height / 2.0
+        # Strictly center the amber circle with the optical midline of the first line of text.
+        center_y = self._text_origin_y() + self.first_line_center
         return QRectF(self.circle_left, center_y - self.circle_diameter / 2.0,
                       self.circle_diameter, self.circle_diameter)
 
@@ -466,8 +485,7 @@ class ClassicCard(QWidget):
         return QRectF(0, 0, max(24.0, self.text_left - 2.0), float(self.height()))
 
     def delete_rect(self):
-        first_row_height = max(self.first_line_height, float(self.check_size))
-        center_y = CARD_PADDING_Y + first_row_height / 2.0
+        center_y = self._text_origin_y() + self.first_line_center
         return QRectF(self.width() - 26, center_y - 11.0, 22, 22)
 
     def set_flash_strength(self, value):
@@ -519,9 +537,7 @@ class ClassicCard(QWidget):
             context = QAbstractTextDocumentLayout.PaintContext()
             context.palette.setColor(QPalette.ColorRole.Text, QColor(th['sub'] if self.task['done'] else th['fg']))
             p.save()
-            doc_height = self.doc.size().height()
-            text_y = (self.height() - doc_height) / 2.0 if doc_height <= self.check_size + 2 else float(CARD_PADDING_Y)
-            p.translate(self.text_left, round(text_y))
+            p.translate(self.text_left, round(self._text_origin_y()))
             self.doc.documentLayout().draw(p, context)
             p.restore()
         if self._hover_t > 0.02 and not dragging and self.editor is None:
@@ -650,8 +666,8 @@ class ClassicCard(QWidget):
     def place_editor(self):
         if self.editor:
             text_width = max(40, self.width() - self.text_left - CARD_RIGHT_SPACE)
-            editor_height = max(math.ceil(self.first_line_height), self.editor.content_height(text_width))
-            top = (self.height() - editor_height) // 2 if editor_height <= self.check_size + 2 else CARD_PADDING_Y
+            editor_height = max(math.ceil(self.first_line_height), self.editor.content_height(text_width)) + 2
+            top = max(0, round(self._text_origin_y()))
             self.editor.setGeometry(self.text_left, top, text_width, editor_height)
 
     def resizeEvent(self, event):

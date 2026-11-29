@@ -12,7 +12,7 @@ def main():
         import hashlib
         assert hashlib.sha256(LATIN_MODEL.read_bytes()).hexdigest()==LATIN_MODEL_SHA256
         destination=DATA_ROOT/'logs/diagnostics.json';destination.parent.mkdir(parents=True,exist_ok=True)
-        destination.write_text(json.dumps({'status':'ok','version':'2.0.5','python':sys.version.split()[0],'qt':qVersion(),'providers':len(catalog())},ensure_ascii=False,indent=2),encoding='utf-8')
+        destination.write_text(json.dumps({'status':'ok','version':'2.1.0','python':sys.version.split()[0],'qt':qVersion(),'providers':len(catalog())},ensure_ascii=False,indent=2),encoding='utf-8')
         return 0
     if '--tasks' in sys.argv:
         from PySide6.QtWidgets import QApplication

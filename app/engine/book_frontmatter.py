@@ -290,14 +290,45 @@ def recover_toc_numbers(page,rows):
     return rows,recovered
 
 
+def _collapse_spaced_label(text):
+    s = text.strip()
+    if re.fullmatch(r'[A-Za-z](?:[ \t]+[A-Za-z]){3,24}', s):
+        return re.sub(r'[ \t]+', '', s)
+    return s
+
+
+def _is_substantive_prose_page(rows):
+    """判断页面是否包含实质性连续叙述正文（如导言、译者序、丛书序），避免误删。"""
+    if not rows:
+        return False
+    texts = [r['t'].strip() for r in rows if r.get('t', '').strip()]
+    total_chars = sum(len(t) for t in texts)
+    if total_chars < 400:
+        return False
+    long_lines = sum(1 for t in texts if len(t) >= 42 and not re.search(r'[.·…⋯]{4,}|\.\s+\.\s+\.', t))
+    return long_lines >= 5
+
+
 def find_contents(inspected):
     """Use the same column and locator rules to recognize and parse the contents."""
     tables = {}
     active = None
     for index, rows in inspected.items():
-        heading = next((r['t'].strip() for r in rows if r['y']<.32*r['ph'] and
-                        (TOC_HEADING.fullmatch(r['t'].strip()) or LIST_HEADING.fullmatch(r['t'].strip()))), '')
+        heading = ''
+        for r in rows:
+            if r['y'] < .32 * r['ph']:
+                cand = _collapse_spaced_label(r['t'])
+                if TOC_HEADING.fullmatch(cand) or LIST_HEADING.fullmatch(cand):
+                    heading = cand
+                    break
         kind = ('figures' if LIST_HEADING.fullmatch(heading) else 'toc') if heading else active
+        if not kind and index < 20:
+            lines = [r for column in toc_lines(rows) for r in column]
+            located = [r for r in lines if locator(r['t'])[1]]
+            dotted = sum(1 for r in located if re.search(r'[.·…⋯]{3,}|\.\s+\.\s+\.', r['t']))
+            prose_lines = sum(1 for r in lines if len(r['t']) > 110 and not re.search(r'[.·…⋯]{3,}|\.\s+\.\s+\.', r['t']))
+            if len(located) >= 6 and (dotted >= 4 or prose_lines <= 1):
+                kind = 'toc'
         count = sum(bool(locator(r['t'])[1]) for column in toc_lines(rows) for r in column) if kind else 0
         active = kind if count >= (3 if heading else 4) else None
         if active:
@@ -403,9 +434,15 @@ def prepare_book_pages(path,pages,page_indices=None):
         confirmed=[i for i,entry in aligned.items() if i in inspected and book_title_match(inspected[i],entry)]
         opening=(min((*confirmed,*explicit_chapters),default=None) if tables or has_publication and len(doc)>=20 else None)
         special={i:[] for i in publication}
+        first_table=min(tables) if tables else None
+        if first_table is not None:
+            special.update((i,[]) for i in selected if i<first_table)
         if opening is not None:
-            special.update((i,[]) for i in selected if i<opening)
             tables={i:table for i,table in tables.items() if i<opening}
+            for i in selected:
+                if i<opening and i not in tables and i not in special:
+                    if first_table is None or i<first_table or not _is_substantive_prose_page(inspected.get(i, ordinary.get(i, []))):
+                        special[i]=[]
         for i,rows in ordinary.items():
             if rows and all(re.fullmatch(r'(?i)this page intentionally left blank[.\s]*',r['t'].strip()) for r in rows):
                 special[i]=[]

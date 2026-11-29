@@ -55,7 +55,8 @@ def filter_material(md,mapping=None):
         elif standalone and (ACK.fullmatch(title) or mapping is None and FRONT.fullmatch(title)):
             skipping=level;in_toc=False;reason='致谢或前置出版材料'
         elif skipping is not None:
-            if heading and level<=skipping:skipping=None
+            if heading and (level<=skipping or re.match(r'(?i)^(?:introduction|prologue|chapter\b|part\b|book\b|第[一1]章)', title)):
+                skipping=None
             elif block!=SECTION_BREAK:reason='致谢或前置出版材料'
         # Raw text/Word books with a clear chapter-one boundary use the same rule.
         if (not reason and not unit and first_chapter is not None and has_toc and i<first_chapter

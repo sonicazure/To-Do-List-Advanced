@@ -7,7 +7,7 @@ from heading_rules import HEADING_WORD_RE, heading_continues, join_heading_text,
 from reference_rules import SECTION_BREAK, is_reference_heading, reference_section_start, is_bibliography_entry, bibliography_entry_start
 from markdown_blocks import STRUCTURE_RE
 from translation_rules import classical_locator
-from citation_rules import continues_citation, ENDNOTES_HEADING, ENDNOTE_ENTRY
+from citation_rules import continues_citation, ENDNOTES_HEADING, ENDNOTE_ENTRY, ENDNOTE_SPACE_ENTRY
 from epigraph_rules import (quote_opens, explicit_attribution, layout_attribution, split_inline_attribution)
 
 BOILERPLATE = [
@@ -230,6 +230,7 @@ def join_rich(body_pages: list, *, preceding=None) -> tuple:
     blocks, pages_of = [], []
     buf, bpages, prev, in_refs, pend, quoted = "", set(), None, False, False, False
     last_title, last_title_kind = None, None
+    last_endnote_num = None
     caption_pages={rows[0]['p'] for rows in body_pages if rows and all(r.get('caption') for r in rows)}
     deferred_captions=[]
 
@@ -278,21 +279,36 @@ def join_rich(body_pages: list, *, preceding=None) -> tuple:
             if not st:
                 continue
             if r.get('endnote'):
-                entry=ENDNOTE_ENTRY.match(st)
+                entry = ENDNOTE_ENTRY.match(st)
+                if not entry:
+                    space_entry = ENDNOTE_SPACE_ENTRY.match(st)
+                    if space_entry:
+                        cand_num = int(space_entry[1])
+                        at_boundary = (
+                            not prev or not prev.get('endnote')
+                            or not buf
+                            or cand_num == 1
+                            or (last_endnote_num is not None and last_endnote_num < cand_num <= last_endnote_num + 5)
+                            or bool(re.search(r'[.!?。！？]["”’)\]]*$', without_note_marks(buf)))
+                        )
+                        if at_boundary and not (buf and word_wrap(buf, st)):
+                            entry = space_entry
                 if entry or not prev or not prev.get('endnote'):
                     flush()
                 if entry:
-                    st=f'[{entry[1]}] '+st[entry.end():]
-                if buf and word_wrap(buf,st):
-                    buf=join_word(buf,st)
+                    last_endnote_num = int(entry[1])
+                    st = f'[{entry[1]}] ' + st[entry.end():]
+                if buf and word_wrap(buf, st):
+                    buf = join_word(buf, st)
                 else:
-                    buf=(buf+' '+st).strip()
+                    buf = (buf + ' ' + st).strip()
                 bpages.add(r['p'])
-                prev,pend=r,False
+                prev, pend = r, False
                 continue
             if prev is not None and prev.get('endnote'):
                 flush()
-                prev,pend=None,False
+                prev, pend = None, False
+                last_endnote_num = None
             if r.get('quote_label'):
                 flush()
                 blocks.append('> '+st)
@@ -488,7 +504,25 @@ def join_rich(body_pages: list, *, preceding=None) -> tuple:
                 # 段末短行：两端对齐排版中自然段最后一行明显短于页宽 → 候选切段（下行裁决）
                 pend = True
     flush()
-    return blocks, pages_of
+    # 收尾合并被跨页或排版微差硬生生切开的英文断词段落（word-\n\nword）
+    susp_conj = {'and', 'or', 'to', 'of', 'in', 'on', 'at', 'by', 'for', 'with', 'from', 'as', 'but', 'nor', 'so', 'yet', 'und', 'oder', 'og', 'et', 'ou'}
+    merged_blocks, merged_pages = [], []
+    for blk, pgs in zip(blocks, pages_of):
+        if (merged_blocks
+                and not merged_blocks[-1].startswith(('#', '>', '-', '*', '|', '[', '<!--'))
+                and not blk.startswith(('#', '>', '-', '*', '|', '[', '<!--'))
+                and re.search(r'[A-Za-z]{2,}-$', merged_blocks[-1])
+                and re.match(r'^[a-z]{2,}', blk)):
+            first_word = re.match(r'^[a-z]+', blk).group(0)
+            prev_max = max(merged_pages[-1]) if merged_pages[-1] else -999
+            curr_min = min(pgs) if pgs else 999
+            if first_word not in susp_conj and 0 <= curr_min - prev_max <= 1:
+                merged_blocks[-1] = merged_blocks[-1][:-1] + blk
+                merged_pages[-1] = merged_pages[-1] | pgs
+                continue
+        merged_blocks.append(blk)
+        merged_pages.append(pgs)
+    return merged_blocks, merged_pages
 
 
 def footnote_paras(fns: list) -> list:

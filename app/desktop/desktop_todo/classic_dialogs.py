@@ -353,7 +353,7 @@ class ClassicAddDialog(ClassicDialog):
         footer = QHBoxLayout()
         footer.setContentsMargins(0, 2, 0, 0)
         footer.setSpacing(8)
-        self.hint = QLabel('Enter 添加 · Esc 取消')
+        self.hint = QLabel('Enter 添加  Esc 取消')
         footer.addWidget(self.hint)
         footer.addStretch()
         self.submit_button = QPushButton('添加')
@@ -953,8 +953,8 @@ class ClassicSettings(ClassicDialog):
 
         # 4. Open behavior switches
         self.switch_labels = []
-        self.topmost = self._switch_row('窗口始终置顶', host.topmost, lambda value: self.setting('topmost', value))
-        self.autostart = self._switch_row('随系统开机自启', False if host.testing else get_autostart(), self.change_autostart)
+        self.topmost = self._switch_row('窗口置顶', host.topmost, lambda value: self.setting('topmost', value))
+        self.autostart = self._switch_row('开机自启', False if host.testing else get_autostart(), self.change_autostart)
 
         self._add_divider()
 

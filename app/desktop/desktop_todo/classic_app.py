@@ -29,7 +29,7 @@ from .classic_metrics import (HEADER_HEIGHT, TITLE_SIZE, CARD_PADDING_Y, CARD_GA
 
 class ClassicWindow(QWidget):
     closed = Signal()
-    VERSION = '2.0.5'
+    VERSION = '2.1.0'
 
     def __init__(self, directory, testing=False):
         super().__init__()

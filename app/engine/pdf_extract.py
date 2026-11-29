@@ -162,12 +162,44 @@ def ocr_pages(pdf: Path, page_indices=None,language=None):
 
 
 LIGATURES=str.maketrans(dict(zip('ﬀﬁﬂﬃﬄﬅﬆ',('ff','fi','fl','ffi','ffl','st','st'))))
+LIGATURE_CHARS=set('ﬀﬁﬂﬃﬄﬅﬆ')
+
+
+def _letterspace_cutoff(chars, size):
+    """基于字符真实间距双峰分布识别拉宽字距（Small Caps / 标题），返回字内假空格上限。"""
+    if size <= 0 or len(chars) < 7:
+        return None
+    raw = ''.join(c['c'] for c in chars).strip()
+    tokens = raw.split()
+    if len(tokens) < 4:
+        return None
+    short_tokens = sum(1 for t in tokens if len(t) <= 2 and any(ch.isalpha() for ch in t))
+    if short_tokens < 3 or short_tokens / len(tokens) < 0.55:
+        return None
+    ratios = []
+    for i, ch in enumerate(chars):
+        if ch['c'] == ' ' and 0 < i < len(chars) - 1:
+            prev_c, next_c = chars[i - 1], chars[i + 1]
+            if (prev_c['c'].isalpha() or prev_c['c'] in "’'") and (next_c['c'].isalpha() or next_c['c'] in "’'"):
+                ratios.append((next_c['bbox'][0] - prev_c['bbox'][2]) / size)
+    if len(ratios) < 3:
+        return None
+    small = [r for r in ratios if r <= 0.28]
+    large = [r for r in ratios if r > 0.28]
+    if len(small) >= 3 and large and min(large) >= 1.8 * max(0.05, median(small)):
+        return (max(small) + min(large)) / 2.0
+    single_alpha = sum(1 for t in tokens if len(t) == 1 and t.isalpha())
+    if single_alpha >= 4 and single_alpha / len(tokens) >= 0.8 and max(ratios) <= 0.28:
+        return 0.29
+    return None
 
 
 def native_span_text(span):
     chars=span.get('chars')
     if chars is None:
-        return span['text']
+        return span['text'].translate(LIGATURES)
+    size = span['size']
+    ls_cut = _letterspace_cutoff(chars, size)
     parts=[]
     for i,char in enumerate(chars):
         value=char['c']
@@ -175,7 +207,23 @@ def native_span_text(span):
             previous,following=chars[i-1],chars[i+1]
             gap=following['bbox'][0]-previous['bbox'][2]
             word_continues=following['c'].isalpha() or (i==len(chars)-2 and following['c'] in '-\xad')
-            if abs(gap)<.04*span['size'] and previous['c'].isalpha() and word_continues:
+            tight_join = (
+                gap < .06 * size
+                and (previous['c'].isalpha() or previous['c'] in '-‐‑')
+                and word_continues
+            )
+            lig_join = (
+                previous['c'] in LIGATURE_CHARS
+                and gap < .14 * size
+                and following['c'].islower()
+            )
+            ls_join = (
+                ls_cut is not None
+                and (gap / size) < ls_cut
+                and (previous['c'].isalpha() or previous['c'] in "’'")
+                and (following['c'].isalpha() or following['c'] in "’'")
+            )
+            if tight_join or lig_join or ls_join:
                 continue
         parts.append(value)
     return ''.join(parts).translate(LIGATURES)

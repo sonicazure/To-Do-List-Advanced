@@ -1,6 +1,20 @@
 # 维护备忘录
 
-适用版本：2.0.5，2026-11-27。维护前先读本文。用户要求保留所有已有功能，简化的是入口和交互；原翻译项目、原 Desktop Sticky、内容归档项目不属于本产品的修改范围。
+适用版本：2.1.0，2026-11-29。维护前先读本文。用户要求保留所有已有功能，简化的是入口和交互；原翻译项目、原 Desktop Sticky、内容归档项目不属于本产品的修改范围。
+
+## 2.1.0 UI 细节修缮与本地 PDF/OCR 规则深度优化
+
+- UI 与交互修缮：
+  - `classic_widgets.py`：引入 `first_line_center` 与统一 `_text_origin_y()` 基准，使左侧黄色圆点、右侧删除按钮、文本绘制与行内编辑器严格对齐第一行文字光学中线（3x 原生 Windows 字体实拍核验零偏移）。
+  - `classic_widgets.py`：修复 `InlineEdit.content_height()` 因 `QPlainTextDocumentLayout.documentSize().height()` 返回行数而非像素导致的双击编辑高度塌缩（单行变矮、多行塌缩成 1 行），改为独立 `QTextDocument` 精确测量像素高度，展示态与编辑态逐像素一致且换行实时增高。
+  - `classic_dialogs.py`：设置页底部开关文案精简为 `窗口置顶` 与 `开机自启`。
+  - `picture_board.py`：大图预览底部操作提示去除圆点分隔符，改为双空格分隔（`滚轮缩放  拖动查看  Esc 关闭`）。
+- 本地 PDF/OCR 规则深度优化（对照 6 本英文学术专著原书 PDF 排查高频共性问题）：
+  - `ocr_archive.py`：中英文自动判定由 `any(CJK)` 改为按全书 CJK 字符数（>=30）及占比（>=15%）综合判定，彻底避免英文书因单个 OCR 误识汉字切入 `chinese_layout` 导致全书章节标题被清空。
+  - `pdf_extract.py`：`native_span_text` 放开负间距/极窄间距假空格清理（`gap < 0.06 * size`，兼容连字重叠负间距与 `-‐‑` 连字符后紧贴假空格），并新增基于字符间距双峰分布的拉宽字距（Small Caps / 标题）折叠规则，精准消除 `fi `/`fl ` 连字伪空格、`word- word` 伪空格与拉宽碎字母。
+  - `pdf_margins.py` & `pdf_layout.py`：放宽拉宽字距页眉的词数上限，新增页顶扫描 OCR 畸变数字页眉（如 `i8oo`/`i8 o o`/`1 1 3`）清理与伪标题抗噪过滤。
+  - `book_frontmatter.py` & `document_policy.py`：目录识别支持拉宽字距（如 `C O N T E N T S`）及无显式标题的点线目录页；已识别目录时跳过目录前封面/扉页/版权页，同时保留目录后、正文第一章之前的实质性连续叙述页（如罗马数字页码的导言、译者导言、丛书序），并防止跳过致谢章节时因标题层级差异误吞后续 `Introduction`。
+  - `citation_rules.py` & `pdf_structure.py`：新增 `ENDNOTE_SPACE_ENTRY` 支持无点号空格分隔尾注（`1 ...`、`2 ...`）按递增/边界切分为独立 `[n]` 条目；收尾阶段自动接回被跨页/排版微差切开的英文断词段落（`word-\n\nword`）。
 
 ## 2.0.5 磁吸手感修复、高清字体与全面 UI 升级
 

@@ -183,7 +183,11 @@ def mark_headings(pages):
                 r['byline']=True;continue
             if (not words or len(text)>190 or len(words)>25 or r.get('quote') or ratio<.84
                     or re.match(r'(?i)^(?:https?://|doi\b|figure\s+\d|table\s+\d|fig\.\s*\d|图\s*\d|表\s*\d)',text)
-                    or re.fullmatch(r'[\dIVXLCDMivxlcdm.()]+',text)):
+                    or re.fullmatch(r'[\dIVXLCDMivxlcdm.()]+',text)
+                    or re.fullmatch(r'[\d\s./-]+',text)
+                    or re.fullmatch(r'[a-z]{1,2}',text)
+                    or (any(ch.isdigit() for ch in text) and re.fullmatch(r'[0-9iIlLoOBsS\s./\-]+',text))
+                    or (text.startswith(('"', '“')) and not text.endswith(('"', '”')) and text[1:2].islower())):
                 continue
             numbered=numbered_heading_level(text)
             distinct=bool(r.get('font') and body_font and r['font']!=body_font)

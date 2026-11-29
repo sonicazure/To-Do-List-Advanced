@@ -7,6 +7,7 @@ OPEN_CITATION_RE = re.compile(r'[(（\[]([^()（）\[\]]{0,300})$')
 PARENTHETICAL_RE = re.compile(r'\([^()]{0,500}\)|（[^（）]{0,500}）|\[[^\[\]]{0,500}\]')
 ENDNOTES_HEADING = re.compile(r'(?i)^(?:notes?|endnotes?|注释|尾注)\s*[:：.]?$')
 ENDNOTE_ENTRY = re.compile(r'^(\d{1,3})[.)](?:[ \t]+(?=\S)|(?=[^\W\d_]))')
+ENDNOTE_SPACE_ENTRY = re.compile(r'^(\d{1,3})[ \t]+(?=[A-ZÀ-ÖØ-Þ"“‘\x27(\[]|[a-z])')
 NAME = r"[A-ZÀ-ÖØ-Þ][^\W\d_]+(?:[’'-][^\W\d_]+)*"
 AUTHORS = rf'{NAME}(?:(?:\s+(?:and|&)\s+|\s+){NAME}){{0,3}}(?:\s+et al\.)?'
 YEAR = r'(?:1[5-9]\d{2}|20\d{2})[a-z]?'

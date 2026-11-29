@@ -162,6 +162,23 @@ def mark_chinese_paragraphs(body):
     return body
 
 
+def _is_chinese_document(pages):
+    """按全书 CJK 字符数量与占比判定中文文档，避免英文书因偶发误识汉字被切入中文排版。"""
+    cjk_count = 0
+    alpha_count = 0
+    for rows in pages:
+        for r in rows:
+            t = r.get('t', '')
+            if not t:
+                continue
+            cjk_count += len(re.findall(fr'[{CJK}]', t))
+            alpha_count += len(re.findall(r'[A-Za-z\u00C0-\u024F]', t))
+    total = cjk_count + alpha_count
+    if total == 0:
+        return False
+    return cjk_count >= 30 and (cjk_count / total) >= 0.15
+
+
 def archive_pdf(path, page_indices=None, language='auto', repair_english=False, target_path=None):
     """输出选页原文；显式开启外文 AI 修复时使用 API，保留原语言。"""
     import pymupdf
@@ -180,8 +197,7 @@ def archive_pdf(path, page_indices=None, language='auto', repair_english=False, 
             raise ValueError('所选页数为空或超出 PDF 范围。')
     pages, engine, _, do_fn = (extract_pages(path,selected,ocr_language='latin') if language=='other'
                                else extract_pages(path,selected))
-    chinese = language == 'zh' or (language == 'auto' and any(
-        re.search(fr'[{CJK}]', r['t']) for rows in pages for r in rows))
+    chinese = language == 'zh' or (language == 'auto' and _is_chinese_document(pages))
     if chinese:
         # GlyphLessFont 隐藏层来自旧 OCR，错误文字与虚拟字号都不能作为中文归档依据。
         hidden = [i for i, rows in zip(selected, pages) if any(r.get('ocr_layer') for r in rows)]

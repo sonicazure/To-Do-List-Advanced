@@ -311,7 +311,7 @@ class PicturePreview(QDialog):
         p.setPen(QColor(self.theme['sub']))
         p.drawText(pct_rect, Qt.AlignCenter, pct)
         p.drawText(QRectF(16, self.height() - 42, max(0, self.width() - 140), 32),
-                   Qt.AlignCenter, '滚轮缩放 · 拖动查看 · Esc 关闭')
+                   Qt.AlignCenter, '滚轮缩放  拖动查看  Esc 关闭')
 
     def resizeEvent(self, event):
         if not hasattr(self, 'close_button'):
