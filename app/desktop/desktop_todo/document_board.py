@@ -1,15 +1,16 @@
 """A bounded desktop-like file board. Removing an item never deletes a file."""
 from pathlib import Path
 import math
-from PySide6.QtCore import Qt, QPointF, QRectF, QFileInfo, Signal, QVariantAnimation, QEasingCurve,QPropertyAnimation,QSignalBlocker
-from PySide6.QtGui import QColor, QPainter, QPen, QFontMetrics, QDesktopServices, QBitmap, QRegion,QTextLayout,QTextOption,QPainterPath
+from PySide6.QtCore import Qt, QPointF, QRect, QRectF, QFileInfo, Signal, QEasingCurve, QSignalBlocker
+from PySide6.QtGui import QColor, QPainter, QPen, QFontMetrics, QDesktopServices, QBitmap, QRegion, QTextLayout, QTextOption, QPainterPath
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QGraphicsView, QGraphicsScene, QGraphicsObject,
                               QGraphicsItem, QFileIconProvider, QFrame, QApplication, QWidget, QHBoxLayout)
-from .classic_metrics import MIN_WIDTH,PAPER_STACK_INSET,TODO_SCROLLBAR_WIDTH
+from .classic_metrics import MIN_WIDTH, PAPER_STACK_INSET, TODO_SCROLLBAR_WIDTH
 from .classic_widgets import rgba, native_font
 from .icons import paint_icon
-from .trash_feedback import TrashEdgeSpill,paint_background,paint_foreground
+from .trash_feedback import TrashEdgeSpill, paint_background, paint_foreground
+from .motion_engine import SmoothAnimation
 
 BOARD_HEIGHT = MIN_WIDTH
 FORMATS = {'.pdf','.epub','.md','.txt','.doc','.docx'}
@@ -26,12 +27,17 @@ class DocumentItem(QGraphicsObject):
         if self.data.get('status')=='complete' and self.data.get('task_id'):
             # A restored completed item has already survived its completion event.
             self.data.setdefault('completion_seen',self.data['task_id'])
-        self._bounds=QRectF();self.refresh_geometry()
+        self._bounds = QRectF()
+        self._label_font = None
+        self._label_text = ''
+        self._label_height = 28
+        self.refresh_geometry()
         self.icon = board.icon_provider.icon(QFileInfo(path))
-        self._pixmaps={}
-        self.lift = 0
-        self.hover_animation = QVariantAnimation(self)
-        self.hover_animation.setDuration(120)
+        self._pixmaps = {}
+        self.lift = 0.0
+        self.hover_animation = SmoothAnimation(self)
+        self.hover_animation.setDuration(110)
+        self.hover_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.hover_animation.valueChanged.connect(self.set_lift)
         self.setFlags(QGraphicsItem.ItemIsMovable | QGraphicsItem.ItemIsSelectable | QGraphicsItem.ItemSendsGeometryChanges)
         self.setAcceptHoverEvents(True)
@@ -42,29 +48,45 @@ class DocumentItem(QGraphicsObject):
         return self._bounds
 
     def refresh_geometry(self):
-        metrics=QFontMetrics(native_font(self.board.host.font_family,min(10,self.board.host.font_size)))
-        bounds=QRectF(0,0,76,55+metrics.height()*2+4)
-        if bounds!=self._bounds:
-            self.prepareGeometryChange();self._bounds=bounds
-        if self.scene():self.setPos(self.board.clamp_position(self.pos(),self._bounds))
+        font = native_font(self.board.host.font_family, min(10, self.board.host.font_size))
+        metrics = QFontMetrics(font)
+        self._label_font = font
+        self._label_height = metrics.height() * 2
+        name = Path(self.path).name
+        if metrics.horizontalAdvance(name) > 70:
+            stem = metrics.elidedText(Path(name).stem, Qt.ElideRight, 70)
+            self._label_text = stem + '\n' + Path(name).suffix
+        else:
+            self._label_text = metrics.elidedText(name, Qt.ElideRight, 70)
+        bounds = QRectF(0, 0, 76, 55 + self._label_height + 4)
+        if bounds != self._bounds:
+            self.prepareGeometryChange()
+            self._bounds = bounds
+        if self.scene():
+            self.setPos(self.board.clamp_position(self.pos(), self._bounds))
 
     def set_lift(self, value):
-        self.lift=float(value);self.update()
+        self.lift = float(value)
+        self.update()
 
-    def hoverEnterEvent(self,event):
-        self.hover_animation.stop();self.hover_animation.setStartValue(self.lift);self.hover_animation.setEndValue(1.)
-        self.hover_animation.start();super().hoverEnterEvent(event)
+    def hoverEnterEvent(self, event):
+        self.hover_animation.stop()
+        self.hover_animation.setStartValue(self.lift)
+        self.hover_animation.setEndValue(1.)
+        self.hover_animation.start()
+        super().hoverEnterEvent(event)
 
-    def hoverLeaveEvent(self,event):
-        self.hover_animation.stop();self.hover_animation.setStartValue(self.lift);self.hover_animation.setEndValue(0.)
-        self.hover_animation.start();super().hoverLeaveEvent(event)
+    def hoverLeaveEvent(self, event):
+        self.hover_animation.stop()
+        self.hover_animation.setStartValue(self.lift)
+        self.hover_animation.setEndValue(0.)
+        self.hover_animation.start()
+        super().hoverLeaveEvent(event)
 
-    def itemChange(self,change,value):
+    def itemChange(self, change, value):
         if change == QGraphicsItem.ItemPositionChange and self.scene():
-            return self.board.clamp_position(value,self.boundingRect())
-        if change == QGraphicsItem.ItemPositionHasChanged:
-            self.board.viewport().update()
-        return super().itemChange(change,value)
+            return self.board.clamp_position(value, self.boundingRect())
+        return super().itemChange(change, value)
 
     def paint(self,painter,option,widget=None):
         host=self.board.host;t=host.theme
@@ -99,17 +121,8 @@ class DocumentItem(QGraphicsObject):
                 painter.setBrush(rgba(t['accent'],0.45))
                 painter.drawRoundedRect(QRectF(bar_rect.left(),bar_rect.top(),bar_rect.width()*0.22,bar_rect.height()),1.25,1.25)
         painter.setPen(QColor(t['fg']))
-        font=native_font(host.font_family,min(10,host.font_size))
-        painter.setFont(font)
-        text=Path(self.path).name
-        metrics=QFontMetrics(font)
-        first=metrics.elidedText(text,Qt.ElideRight,70)
-        # Keep the extension on a second line for long desktop-style names.
-        if metrics.horizontalAdvance(text)>70:
-            stem=metrics.elidedText(Path(text).stem,Qt.ElideRight,70)
-            text=stem+'\n'+Path(text).suffix
-        else:text=first
-        painter.drawText(QRectF(3,56,70,metrics.height()*2),Qt.AlignHCenter|Qt.AlignTop,text)
+        painter.setFont(self._label_font or native_font(host.font_family, min(10, host.font_size)))
+        painter.drawText(QRectF(3, 56, 70, self._label_height), Qt.AlignHCenter | Qt.AlignTop, self._label_text)
         if self.data['locked']:
             paint_icon(painter,'lock',QRectF(3,3,16,16),t['accent'],1.4)
         status_rect=QRectF(58,self.boundingRect().height()-18,16,16)
@@ -182,17 +195,20 @@ class PaperStack(QWidget):
 
     def paintEvent(self,event):
         painter=QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
+        # 纯轴对齐纸叠矩形关闭 AA，直接走 Qt SIMD 极速光栅化，像素边更锐利
+        painter.setRenderHint(QPainter.Antialiasing, False)
         theme=self.host.theme
         alpha=min(1,self.host.opacity/100+.2)
         width=self.width()-TODO_SCROLLBAR_WIDTH
         height=self.height()
-        painter.setPen(QPen(rgba(theme['paper_stack_edge'],alpha),1))
-        painter.setBrush(rgba(theme['paper_back'],alpha))
-        painter.drawRect(QRectF(.5,6.5,width-1,height-13))
-        painter.setBrush(rgba(theme['paper_middle'],alpha))
-        painter.drawRect(QRectF(4.5,3.5,width-5,height-7))
-        painter.fillRect(QRectF(PAPER_STACK_INSET-1.5,1.5,1.5,height-3),rgba(theme['paper_spine'],alpha))
+        edge_pen=QPen(rgba(theme['paper_stack_edge'],alpha),1)
+        painter.fillRect(1, 7, max(0, width - 2), max(0, height - 14), rgba(theme['paper_back'], alpha))
+        painter.setPen(edge_pen)
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRect(0, 6, max(0, width - 1), max(0, height - 13))
+        painter.fillRect(5, 4, max(0, width - 6), max(0, height - 8), rgba(theme['paper_middle'], alpha))
+        painter.drawRect(4, 3, max(0, width - 5), max(0, height - 7))
+        painter.fillRect(PAPER_STACK_INSET - 2, 1, 2, max(0, height - 2), rgba(theme['paper_spine'], alpha))
 
     def dragEnterEvent(self,event):
         if event.mimeData().hasUrls():event.acceptProposedAction()
@@ -220,28 +236,30 @@ class DocumentBoard(QGraphicsView):
         super().__init__(parent)
         self.host=host
         self.entries={}
-        self.hint_opacity=1.
-        self.hint_animation=QVariantAnimation(self)
-        self.hint_animation.setDuration(190);self.hint_animation.setEasingCurve(QEasingCurve.OutCubic)
+        self.hint_opacity = 1.
+        self.hint_animation = SmoothAnimation(self)
+        self.hint_animation.setDuration(180)
+        self.hint_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.hint_animation.valueChanged.connect(self.set_hint_opacity)
-        self.removing_items=set()
-        self.icon_provider=QFileIconProvider()
-        self._z=0;self.trash_hover=False
-        self.document_drag_active=False
-        self.trash_drag_cancelled=False
-        self.trash_removable=True
-        self.trash_proximity=0.
-        self._trash_proximity_target=0.
-        self._trash_pointer=None
-        self.trash_spill=None
-        self.trash_alpha=0.
-        self.trash_animation=QVariantAnimation(self)
-        self.trash_animation.setDuration(340)
-        self.trash_animation.setEasingCurve(QEasingCurve.OutCubic)
+        self.removing_items = set()
+        self.icon_provider = QFileIconProvider()
+        self._z = 0
+        self.trash_hover = False
+        self.document_drag_active = False
+        self.trash_drag_cancelled = False
+        self.trash_removable = True
+        self.trash_proximity = 0.
+        self._trash_proximity_target = 0.
+        self._trash_pointer = None
+        self.trash_spill = None
+        self.trash_alpha = 0.
+        self.trash_animation = SmoothAnimation(self)
+        self.trash_animation.setDuration(280)
+        self.trash_animation.setEasingCurve(QEasingCurve.Type.OutQuart)
         self.trash_animation.valueChanged.connect(self.set_trash_alpha)
-        self.trash_proximity_animation=QVariantAnimation(self)
-        self.trash_proximity_animation.setDuration(110)
-        self.trash_proximity_animation.setEasingCurve(QEasingCurve.OutCubic)
+        self.trash_proximity_animation = SmoothAnimation(self)
+        self.trash_proximity_animation.setDuration(100)
+        self.trash_proximity_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.trash_proximity_animation.valueChanged.connect(self.set_trash_proximity)
         self.setScene(QGraphicsScene(self))
         self.scene().selectionChanged.connect(self.selectionChanged)
@@ -289,26 +307,36 @@ class DocumentBoard(QGraphicsView):
         self.update_trash_surfaces()
 
     def update_trash_surfaces(self):
-        self.viewport().update()
-        if self.trash_spill is not None:self.trash_spill.sync()
+        # 仅局部刷新顶部垃圾桶与柔光覆盖条带，避免全画布无谓重绘
+        vw = self.viewport().width()
+        vh = self.viewport().height()
+        self.viewport().update(QRect(0, 0, vw, min(vh, 112)))
+        if self.trash_spill is not None:
+            self.trash_spill.sync()
 
-    def update_trash_drag(self,point,removable=True):
-        if not self.document_drag_active:return
-        self._trash_pointer=QPointF(point)
-        self.trash_removable=removable
-        self.trash_hover=removable and self.trash_shape().contains(point)
-        rect=self.trash_rect()
-        distance=max(0,math.hypot(point.x()-rect.center().x(),point.y()-rect.top())-rect.width()/2)
-        approach=1.-min(1.,distance/100)
-        target=approach*approach*(3-2*approach) if removable else 0.
-        if abs(target-self._trash_proximity_target)>.001:
-            self._trash_proximity_target=target
+    def update_trash_drag(self, point, removable=True):
+        if not self.document_drag_active:
+            return
+        self._trash_pointer = QPointF(point)
+        prev_hover = self.trash_hover
+        prev_rem = self.trash_removable
+        self.trash_removable = removable
+        self.trash_hover = removable and self.trash_shape().contains(point)
+        rect = self.trash_rect()
+        distance = max(0, math.hypot(point.x() - rect.center().x(), point.y() - rect.top()) - rect.width() / 2)
+        approach = 1. - min(1., distance / 100)
+        target = approach * approach * (3 - 2 * approach) if removable else 0.
+        target_changed = abs(target - self._trash_proximity_target) > .004
+        if target_changed:
+            self._trash_proximity_target = target
             self.trash_proximity_animation.stop()
             with QSignalBlocker(self.trash_proximity_animation):
                 self.trash_proximity_animation.setStartValue(float(self.trash_proximity))
                 self.trash_proximity_animation.setEndValue(float(target))
+                self.trash_proximity_animation.setCurrentTime(0)
             self.trash_proximity_animation.start()
-        self.update_trash_surfaces()
+        if prev_hover != self.trash_hover or prev_rem != removable:
+            self.update_trash_surfaces()
 
     def set_document_drag(self,active):
         if self.document_drag_active==active:
@@ -331,11 +359,18 @@ class DocumentBoard(QGraphicsView):
 
     def drawBackground(self,painter,rect):
         t=self.host.theme;alpha=min(1,self.host.opacity/100+.2)
-        painter.save();painter.setCompositionMode(QPainter.CompositionMode_Source)
-        painter.fillRect(self.sceneRect(),rgba(t['paper'],alpha))
+        sr=self.sceneRect()
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        painter.setCompositionMode(QPainter.CompositionMode_Source)
+        # 仅清空和填充本次脏区 clip 与 sceneRect 交集，避免大面积盲填
+        fill_area = sr.intersected(rect) if not rect.isNull() else sr
+        painter.fillRect(fill_area, rgba(t['paper'], alpha))
         painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
         painter.setPen(QPen(rgba(t['paper_edge'],alpha),1))
-        painter.drawRect(self.sceneRect().adjusted(.5,.5,-.5,-.5))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRect(int(sr.left()), int(sr.top()), max(0, int(sr.width()) - 1), max(0, int(sr.height()) - 1))
+        painter.setRenderHint(QPainter.Antialiasing, True)
         if not self.entries and not self.removing_items:
             painter.save();painter.setOpacity(self.hint_opacity)
             painter.setPen(QColor(t['sub']))
@@ -352,7 +387,7 @@ class DocumentBoard(QGraphicsView):
         self.hint_opacity=float(value);self.viewport().update()
 
     def draw_hint(self,painter):
-        font=native_font(self.host.font_family,max(1,self.host.font_size-1));metrics=QFontMetrics(font)
+        font=native_font(self.host.font_family,max(7,self.host.font_size-2));metrics=QFontMetrics(font)
         area=self.sceneRect().adjusted(8,8,-8,-8)
         key=(font.toString(),area.width())
         if key!=getattr(self,'_hint_layout_key',None):
@@ -374,7 +409,7 @@ class DocumentBoard(QGraphicsView):
         for layout in self._hint_layouts:layout.draw(painter,QPointF(area.left(),top))
 
     def hint_lines(self):
-        return ('拖入文档，点击开始批量翻译','单击选中后指定范围，双击打开','右键锁定，再次右键解锁','框选可一起拖动，解锁后可移除')
+        return ('拖入文档，点击右下角开始翻译','单击选范围  双击打开','右键锁定  拖至顶部移除')
 
     def draw_trash(self,painter):
         paint_background(self,painter)
@@ -440,10 +475,12 @@ class DocumentBoard(QGraphicsView):
                 item.setFlag(QGraphicsItem.ItemIsSelectable,False)
                 item.setFlag(QGraphicsItem.ItemIsMovable,False)
                 item.setToolTip('');self.removing_items.add(item)
-                item.removal_fade=QPropertyAnimation(item,b'opacity',item)
-                item.removal_fade.setDuration(240);item.removal_fade.setEasingCurve(QEasingCurve.InOutCubic)
-                item.removal_fade.setStartValue(item.opacity());item.removal_fade.setEndValue(0.)
-                item.removal_fade.finished.connect(lambda value=item:self.finish_removing(value))
+                item.removal_fade = SmoothAnimation(item, target=item, prop=b'opacity')
+                item.removal_fade.setDuration(200)
+                item.removal_fade.setEasingCurve(QEasingCurve.Type.InOutCubic)
+                item.removal_fade.setStartValue(item.opacity())
+                item.removal_fade.setEndValue(0.)
+                item.removal_fade.finished.connect(lambda value=item: self.finish_removing(value))
                 item.removal_fade.start()
         self.changed.emit();self.viewport().update()
 

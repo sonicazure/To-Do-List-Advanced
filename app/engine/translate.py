@@ -267,16 +267,25 @@ def process_document(path, client, terms, page_indices=None, chapters=None, rang
     progress = TranslationProgress(path, [page_indices, range_label, range_description, md,output_format], terms) if output_format!='original' else None
     title_zh = author_zh = ''
     translated = md
+    checkpoint_state = {'dirty': 0, 'last_flush': time.monotonic(), 'pending_body': None}
 
-    def checkpoint(body):
-        header = output_header(path, metadata, title_zh, author_zh, range_description,output_format=output_format)
+    def checkpoint(body, *, force=False):
+        checkpoint_state['pending_body'] = body
+        checkpoint_state['dirty'] += 1
+        now = time.monotonic()
+        if not force and checkpoint_state['dirty'] < 8 and (now - checkpoint_state['last_flush']) < 2.5:
+            return
+        header = output_header(path, metadata, title_zh, author_zh, range_description, output_format=output_format)
         banner = '> [!warning] 未完成译稿：已完成译文已保存；未译或失败段落保留原文。\n\n'
-        atomic_text(partial, banner + header + body)
+        atomic_text(partial, banner + header + body, fsync=force)
+        checkpoint_state['dirty'] = 0
+        checkpoint_state['last_flush'] = now
+        checkpoint_state['pending_body'] = None
 
     def cached_translate(client, text, terms):
         return progress.translate(client, text, terms, translate_block)
 
-    checkpoint(render_prepared(md))
+    checkpoint(render_prepared(md), force=True)
     finished = False
     try:
         if output_format=='original':
@@ -303,7 +312,7 @@ def process_document(path, client, terms, page_indices=None, chapters=None, rang
                 raise
             except Exception as e:
                 report('verify',warning=f'{role}保留原文；正文完整性单独检查。')
-        checkpoint(translated)
+        checkpoint(translated, force=True)
         expected=split_blocks(md,merge_wrapped_headings=mapping is None and output_format!='original')
         if mapping is None and output_format!='original':expected=split_epigraph_blocks(expected)
         expected,_,_=normalize_footnotes(expected,mapping)
@@ -318,6 +327,16 @@ def process_document(path, client, terms, page_indices=None, chapters=None, rang
     except Exception as e:
         raise RuntimeError(f'处理异常：{e}；当前进度已保留：{partial}') from e
     finally:
+        if progress is not None:
+            try:
+                progress.flush(force=True)
+            except OSError:
+                pass
+        if checkpoint_state['pending_body'] is not None:
+            try:
+                checkpoint(checkpoint_state['pending_body'], force=True)
+            except OSError:
+                pass
         if save_audit:
             audit_file = cache_path('audit.json') or RECORD_FILE.parent / 'legacy-cache/audit' / (hashlib.sha256(str(target).encode()).hexdigest()[:20]+'.json')
             atomic_text(audit_file, json.dumps({'source':str(path.resolve()),

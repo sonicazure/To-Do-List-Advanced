@@ -223,7 +223,13 @@ def archive_pdf(path, page_indices=None, language='auto', repair_english=False, 
     if chinese:
         md = clean_chinese_spaces(md)
     elif repair_english and (repair_indices:=ocr_block_indices(pages,mapping)):
-        md = restore_ocr_md(md, make_client(),repair_indices=repair_indices)
+        repair_client = make_client()
+        try:
+            md = restore_ocr_md(md, repair_client, repair_indices=repair_indices)
+        finally:
+            closer = getattr(repair_client, 'close', None)
+            if callable(closer):
+                closer()
         engine += '+AI外文修复' if language=='other' else '+AI英文修复'
     if not md.strip():
         raise ValueError('所选页面未提取到文字，未写入归档。')

@@ -1,6 +1,20 @@
 # 维护备忘录
 
-适用版本：2.1.0，2026-11-29。维护前先读本文。用户要求保留所有已有功能，简化的是入口和交互；原翻译项目、原 Desktop Sticky、内容归档项目不属于本产品的修改范围。
+适用版本：2.2.0，2026-12-08。维护前先读本文。用户要求保留所有已有功能，简化的是入口和交互；原翻译项目、原 Desktop Sticky、内容归档项目不属于本产品的修改范围。
+
+## 2.2.0 底层工程加固、高刷流畅动效引擎与交互细节全面打磨
+
+- 底层架构加固：
+  - `app/atomic_io.py`、`app/engine/publish_files.py`：统一 UUID 原子写入 + 指数退避重试 + 自动 `.bak` 备份恢复；非覆盖冲突安全发布与仅成功后落盘回执。
+  - `app/engine/task_store.py`、`task_worker.py`、`job_context.py`、`translation_progress.py`：SQLite WAL + `busy_timeout`、事务外源快照防长时间锁库、进程锁显式释放、节流批量落盘（兼容平铺格式）与可中断退避熔断。
+  - `app/engine/pdf_extract.py`、`url_rules.py`、`output_files.py`、`epub_reader.py`、`glossary.py`：单次提取文本防句柄泄漏、ReDoS 免疫 URL 检测、MAX_PATH 与 Windows 保留名安全裁剪、EPUB 单次 DOM 解析及 GB18030 回退、词表注释跳过与单遍编译。
+  - `app/desktop/desktop_todo/qt_guard.py`、`picture_board.py`、`picture_ocr.py`：单复用 `TimerHost`、线程池异步缩略图 LRU 解码、OCR 单例推理锁。
+- 全链路高刷动效与渲染引擎：
+  - `motion_engine.py`：全局单一 `_FrameClock`（`Qt.PreciseTimer` + 按需 `winmm.timeBeginPeriod(1)`，空闲 600ms 自动释放）与 `SmoothAnimation`（无漂移插值、同帧批量驱动、`shiboken6.isValid` 与代数守卫）。
+  - `classic_app.py`、`workspace_motion.py`、`task_monitor.py`：彻底根除 SQLite WAL 引起的 `TaskMonitor` 100ms 目录自激死循环与 `save_config` 主线程同步 `fsync` 阻塞（新增 `_AsyncConfigWriter`）；展开/收起采用包络定高 + `CompositionMode_Source` 覆写合成（半透明模式 ΔRGBA = 0 零闪深）、零 `todo_scroll.render` 冻屏；修复 `show()` 前 `viewport().width()` 误折行撑爆初始高度的 Bug，初次启动紧凑囊括现有待办、展开优先向下（空间不足再向上）；修复小眼睛坐标锚定与 `WorkspaceTabs` 同步裁切/缩回脊柱；修复隐藏面板 `isHidden()` 互斥防止双倍绘制。
+  - `icons.py`、`classic_widgets.py`、`workspace_tabs.py`、`trash_feedback.py`、`document_board.py`、`picture_board.py`、`classic_dialogs.py`：全面离屏高 DPI 位图缓存、移除删除卡片与通知条的 `QGraphicsOpacityEffect`、废除字体下拉框每帧 `setMask`、大图预览视口裁剪子图投影。
+  - `translation_widgets.py`、`classic_dialogs.py`、`classic_metrics.py`：统一 `FinalFormatPicker` 与 `AlphaRange` 的 Editorial 圆角与深浅色主题适配（`_resolve_theme_host` 兼容主窗内嵌下拉框）；功能区提示精简为 3 行双空格并缩小 1 号字，底栏与选框字号同步缩小 1 号且上下等距（6px）。
+- 自动化测试套件：`tests/` 下共 32 项单元测试覆盖原子 I/O、引擎流水线、GUI 渲染、动效生命周期、像素零闪深、WAL 防振荡与深浅色下拉框适配。
 
 ## 2.1.0 UI 细节修缮与本地 PDF/OCR 规则深度优化
 

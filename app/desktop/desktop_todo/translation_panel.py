@@ -3,7 +3,7 @@ import json
 import os
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QProcess, QProcessEnvironment, QTimer, QUrl, Signal,QVariantAnimation,QEasingCurve,QAbstractAnimation
+from PySide6.QtCore import Qt, QProcess, QProcessEnvironment, QTimer, QUrl, Signal, QEasingCurve, QAbstractAnimation
 from PySide6.QtGui import QDesktopServices, QFont, QFontMetrics, QAction
 from shiboken6 import isValid
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -11,8 +11,10 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushB
     QTableWidgetItem, QHeaderView, QAbstractItemView, QMessageBox, QFormLayout,
     QPlainTextEdit, QDialogButtonBox, QApplication, QWidget, QGridLayout, QSizePolicy, QScrollArea, QFrame, QMenu,QGraphicsOpacityEffect)
 
+from atomic_io import read_json_safe
 from product_paths import PRODUCT_ROOT, DATA_ROOT, ENGINE_ROOT, CONFIG_ROOT
 from .task_monitor import TaskMonitor
+from .motion_engine import SmoothAnimation
 from .translation_helpers import (run_task_cli, compute_task_progress,
                                   open_glossary_file, open_translation_output)
 LAB=PRODUCT_ROOT
@@ -32,6 +34,11 @@ FORMAT_MODE={value:key for key,value in FINAL_FORMAT.items()}
 def desktop_path():
     from PySide6.QtCore import QStandardPaths
     return QStandardPaths.writableLocation(QStandardPaths.DesktopLocation) or str(Path.home()/'Desktop')
+
+
+def _is_valid_output_dir(text):
+    value = (text or '').strip()
+    return bool(value) and Path(value).expanduser().is_dir()
 
 
 class DropFiles(QListWidget):
@@ -94,12 +101,13 @@ class TranslationPanel(QDialog):
         self.action_process = None
         self.inspection_process = None
         self._last_summary = ''
+        self._scope_save_timer = QTimer(self)
+        self._scope_save_timer.setSingleShot(True)
+        self._scope_save_timer.setInterval(300)
+        self._scope_save_timer.timeout.connect(self.board_changed)
         QApplication.instance().aboutToQuit.connect(self.shutdown_frontend)
-        self.preferences = {}
-        try:
-            self.preferences = json.loads(PREFERENCES.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            pass
+        loaded_prefs = read_json_safe(PREFERENCES, use_backup=True, default={}, strict=False)
+        self.preferences = loaded_prefs if isinstance(loaded_prefs, dict) else {}
         root = QVBoxLayout(self)
         root.setSpacing(10)
         if embedded:
@@ -404,40 +412,58 @@ class TranslationPanel(QDialog):
     def refresh_style(self):
         if not self.embedded:
             return
-        t=self.host.theme
-        from .classic_widgets import native_font,classic_title_font
-        font=native_font(self.host.font_family,max(1,self.host.font_size-1))
-        self.setStyleSheet(f'QWidget {{background:transparent;color:{t["fg"]};}}')
-        self.setFont(font)
-        heading=classic_title_font();self.title_label.setFont(heading)
-        self.fit_submission_row()
-        # Optical inset: CJK ink starts inside its layout box. The right pixel
-        # compensates the row's left outset, keeping the input's x unchanged.
-        self.scope_label.setContentsMargins(0,0,1,1)
-        self.scope_label.setStyleSheet(f'color:{t["sub"]};background:transparent;')
-        self.draft_label.setStyleSheet(f'color:{t["sub"]};background:transparent;')
+        t = self.host.theme
+        style_key = (self.host.theme_name, self.host.font_family, self.host.font_size, self.host.font_bold)
+        if style_key != getattr(self, '_panel_style_key', None):
+            from .classic_widgets import native_font, classic_title_font
+            font = native_font(self.host.font_family, max(1, self.host.font_size - 1))
+            self.setStyleSheet(f'QWidget {{background:transparent;color:{t["fg"]};}}')
+            self.setFont(font)
+            heading = classic_title_font()
+            self.title_label.setFont(heading)
+            self.fit_submission_row()
+            # Optical inset: CJK ink starts inside its layout box. The right pixel
+            # compensates the row's left outset, keeping the input's x unchanged.
+            self.scope_label.setContentsMargins(0, 0, 1, 1)
+            self.scope_label.setStyleSheet(f'color:{t["sub"]};background:transparent;')
+            self.draft_label.setStyleSheet(f'color:{t["sub"]};background:transparent;')
+            self._panel_style_key = style_key
+            for item in self.board.entries.values():
+                item.refresh_geometry()
+                item.update()
         self.title_label.update()
         self.selection.update()
         self.mode.update()
         self.paper_stack.update()
         self.board.viewport().update()
-        for item in self.board.entries.values():item.refresh_geometry();item.update()
 
     def fit_submission_row(self):
-        if not self.embedded or not hasattr(self,'draft_label') or getattr(self,'_fitting_submission',False):return
-        self._fitting_submission=True
+        if not self.embedded or not hasattr(self, 'draft_label') or getattr(self, '_fitting_submission', False):
+            return
+        fit_key = (self.width(), self.host.font_family, self.host.font_size)
+        if fit_key == getattr(self, '_submission_fit_key', None):
+            return
+        self._fitting_submission = True
         try:
             from .classic_widgets import native_font
-            size=max(1,self.host.font_size-1)
+            size = max(7, self.host.font_size - 2)
             while True:
-                font=native_font(self.host.font_family,size);metrics=QFontMetrics(font)
-                label=metrics.horizontalAdvance('范围')+1;draft=metrics.horizontalAdvance('定稿')
-                width=metrics.horizontalAdvance('中外对照')+27
-                if label+draft+width+30+24+16+10<=self.width() or size<=8:break
-                size-=1
-            for widget in (self.selection,self.scope_label,self.draft_label,self.mode):widget.setFont(font)
-            self.scope_label.setFixedWidth(label);self.draft_label.setFixedWidth(draft);self.mode.setFixedWidth(width)
-        finally:self._fitting_submission=False
+                font = native_font(self.host.font_family, size)
+                metrics = QFontMetrics(font)
+                label = metrics.horizontalAdvance('范围') + 1
+                draft = metrics.horizontalAdvance('定稿')
+                width = metrics.horizontalAdvance('中外对照') + 27
+                if label + draft + width + 30 + 24 + 16 + 10 <= self.width() or size <= 7:
+                    break
+                size -= 1
+            for widget in (self.selection, self.scope_label, self.draft_label, self.mode):
+                widget.setFont(font)
+            self.scope_label.setFixedWidth(label)
+            self.draft_label.setFixedWidth(draft)
+            self.mode.setFixedWidth(width)
+            self._submission_fit_key = fit_key
+        finally:
+            self._fitting_submission = False
 
     def resizeEvent(self,event):
         super().resizeEvent(event)
@@ -596,16 +622,19 @@ class TranslationPanel(QDialog):
             if item.data['scope']!=scope:
                 item.data.update(scope=scope,task_id='',status='')
                 item.update()
-        self.board_changed()
+        self._scope_save_timer.start()
 
     def submit_board(self):
+        if self._scope_save_timer.isActive():
+            self._scope_save_timer.stop()
+            self.board_changed()
         if self.action_process or getattr(self,'_board_plan',None):
             return
         if not self.board.entries:
             return
         selected=set(self.board.selected_paths())
         targets=[(path,item) for path,item in self.board.entries.items() if not selected or path in selected]
-        if not Path(self.output.text()).is_dir():
+        if not _is_valid_output_dir(self.output.text()):
             self.message.setText('保存文件夹不存在，请在翻译设置中选择。')
             for _,item in targets:
                 item.data['status']='failed';item.setToolTip(self.message.text());item.update()
@@ -615,7 +644,13 @@ class TranslationPanel(QDialog):
         except OSError:
             return
         groups={}
-        try:profile=self.model_settings().active_profile()
+        needs_online = any(
+            item.data['final_format'] != 'original' or self._repair_by_mode.get(FORMAT_MODE[item.data['final_format']], False)
+            for _, item in targets
+        )
+        try:
+            ms = self.model_settings()
+            profile = ms.active_profile() if needs_online else ms.active_profile_optional()
         except (OSError,ValueError) as error:
             self.message.setText(str(error));return
         resumable={row['id']:row for row in self.rows if row['status'] in ('failed','partial','paused','blocked')}
@@ -725,7 +760,7 @@ class TranslationPanel(QDialog):
         if not self.files:
             self.message.setText('请先拖入或选择文档。')
             return
-        if not Path(self.output.text()).is_dir():
+        if not _is_valid_output_dir(self.output.text()):
             self.message.setText('请选择存在的保存文件夹。')
             return
         try:
@@ -1201,9 +1236,9 @@ class TranslationPanel(QDialog):
         layout.addWidget(self.model_fields)
         self.model_fields.hide()
         self.model_effect=QGraphicsOpacityEffect(self.model_fields);self.model_fields.setGraphicsEffect(self.model_effect)
-        self.model_effect.setOpacity(1.)
-        self.model_animation=QVariantAnimation(self);self.model_animation.setDuration(190)
-        self.model_animation.setEasingCurve(QEasingCurve.InOutCubic)
+        self.model_effect.setOpacity(1.);self.model_effect.setEnabled(False)
+        self.model_animation=SmoothAnimation(self);self.model_animation.setDuration(170)
+        self.model_animation.setEasingCurve(QEasingCurve.Type.OutQuart)
         self.model_animation.valueChanged.connect(self.model_reveal_frame)
         self.model_animation.finished.connect(self.finish_model_reveal)
         self._model_target=False
@@ -1240,6 +1275,7 @@ class TranslationPanel(QDialog):
         # Keep the top rows fixed. The section owns its reveal spacing, so
         # making it visible at height zero does not introduce an instant gap.
         self.model_fields.setMaximumHeight(self._model_start_section);self.model_fields.show()
+        self.model_effect.setEnabled(True)
         self.model_effect.setOpacity(self._model_start_opacity)
         dialog.setFixedHeight(self._model_start_height)
         self.model_animation.setStartValue(0.);self.model_animation.setEndValue(1.);self.model_animation.start()
@@ -1253,7 +1289,7 @@ class TranslationPanel(QDialog):
 
     def finish_model_reveal(self):
         self.model_fields.setMaximumHeight(16777215);self.model_fields.setVisible(self._model_target)
-        self.model_effect.setOpacity(1.)
+        self.model_effect.setOpacity(1.);self.model_effect.setEnabled(False)
         self.refit_auxiliary()
 
     def refit_auxiliary(self):
@@ -1301,8 +1337,15 @@ class TranslationPanel(QDialog):
         dialog.setWindowTitle('翻译密钥')
         layout = QVBoxLayout(dialog)
         layout.addWidget(self.key_area);self.key_area.show();dialog.resize(340,dialog.sizeHint().height())
-        self._key_dialog=dialog;dialog.exec();self._key_dialog=None
-        self.key_area.setParent(self);self.key_area.hide()
+        self._key_dialog=dialog
+        try:
+            dialog.exec()
+        finally:
+            self._key_dialog=None
+            if isValid(self.key_area) and isValid(self):
+                layout.removeWidget(self.key_area)
+                self.key_area.setParent(self)
+                self.key_area.hide()
 
     def save_key(self, value):
         try:
@@ -1337,6 +1380,10 @@ class TranslationPanel(QDialog):
             super().keyPressEvent(event)
 
     def shutdown_frontend(self):
+        if self._scope_save_timer.isActive():
+            self._scope_save_timer.stop()
+            if self.embedded:
+                self.board_changed()
         self._shutting_down=True
         self.task_monitor.stop()
         for process in list(self.processes):

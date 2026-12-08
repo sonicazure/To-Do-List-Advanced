@@ -8,8 +8,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("桌面待办与翻译")]
 [assembly: AssemblyDescription("桌面待办与翻译便携入口")]
 [assembly: AssemblyProduct("桌面待办与翻译")]
-[assembly: AssemblyVersion("2.1.0.0")]
-[assembly: AssemblyFileVersion("2.1.0.0")]
+[assembly: AssemblyVersion("2.2.0.0")]
+[assembly: AssemblyFileVersion("2.2.0.0")]
 
 internal static class Launcher
 {

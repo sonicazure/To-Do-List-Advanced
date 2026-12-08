@@ -9,6 +9,7 @@ import re
 import time
 from uuid import uuid4
 from .model import atomic_json, read_json, DataError
+from atomic_io import replace_with_retry, sha256_file
 
 EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif', '.tif', '.tiff'}
 MAX_FILE_BYTES = 128 * 1024 * 1024
@@ -20,7 +21,8 @@ class PictureStore:
         self.root = Path(directory) / 'pictures'
         self.assets = self.root / 'assets'
         self.path = self.root / 'board.json'
-        data = read_json(self.path) if self.path.exists() else dict(version=2, entries=[])
+        has_state = self.path.exists() or self.path.with_name(self.path.name + '.bak').exists()
+        data = read_json(self.path) if has_state else dict(version=2, entries=[])
         self.entries = self._validate(data)
         self.removed = []
         if not isinstance(data.get('removed',[]),list):raise DataError('贴图移除记录无效，原文件已保留。')
@@ -79,10 +81,10 @@ class PictureStore:
         self.assets.mkdir(parents=True,exist_ok=True)
         target=self.asset(entry);temporary=self.assets/(uuid4().hex+'.tmp')
         try:
-            if not target.is_file() or hashlib.sha256(target.read_bytes()).hexdigest()!=identifier:
+            if not target.is_file() or sha256_file(target)!=identifier:
                 with temporary.open('xb') as stream:
                     stream.write(data);stream.flush();os.fsync(stream.fileno())
-                os.replace(temporary,target)
+                replace_with_retry(temporary,target)
             if not existing:
                 pending=[record for record in self.removed if record['entry']['id']!=identifier]
                 candidate=self._validate(dict(version=2,entries=self.entries+[entry]))
@@ -143,7 +145,7 @@ class PictureStore:
                 safe=[entry for entry in old if entry['id']+entry['extension'] in keep]
                 if len(safe)!=len(old) or any(record['entry']['id']+record['entry']['extension'] not in keep for record in data.get('removed',[])):
                     temporary.write_text(json.dumps(dict(version=2,entries=safe,removed=[]),ensure_ascii=False,indent=2),encoding='utf-8')
-                    os.replace(temporary,backup)
+                    replace_with_retry(temporary,backup)
             except (OSError,ValueError,DataError,KeyError,TypeError):
                 self.cleanup_errors.append('backup');return
             finally:temporary.unlink(missing_ok=True)

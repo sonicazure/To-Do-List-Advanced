@@ -9,9 +9,7 @@ from .icons import paint_icon
 
 class PictureItem(DocumentItem):
     def __init__(self,board,entry):
-        pixmap=board.owner.thumbnail(entry)
-        saved_aspect=entry.get('w',1)/entry.get('h',1) if entry.get('w',1)>0 and entry.get('h',1)>0 else 1.
-        self.aspect=pixmap.width()/pixmap.height() if not pixmap.isNull() else saved_aspect
+        self.aspect=board.owner.image_aspect(entry)
         self.layout_position=QPointF(entry.get('x',0),entry.get('y',0))
         self.resizing=None
         super().__init__(board,entry['id'],entry)
@@ -49,8 +47,13 @@ class PictureItem(DocumentItem):
     def paint(self,painter,option,widget=None):
         theme=self.board.host.theme;bounds=self.boundingRect()
         painter.setRenderHints(QPainter.Antialiasing|QPainter.SmoothPixmapTransform)
-        pixmap=self.board.owner.thumbnail(self.data)
-        if not pixmap.isNull():painter.drawPixmap(bounds,pixmap,QRectF(pixmap.rect()))
+        pixmap=self.board.owner.thumbnail_async(self.data)
+        if pixmap is None:
+            painter.setPen(QPen(rgba(theme['border'], .45), 1))
+            painter.setBrush(rgba(theme['panel'], .55))
+            painter.drawRoundedRect(bounds.adjusted(.5, .5, -.5, -.5), 3, 3)
+        elif not pixmap.isNull():
+            painter.drawPixmap(bounds,pixmap,QRectF(pixmap.rect()))
         else:
             painter.setPen(QColor(theme['sub']));painter.drawText(bounds,Qt.AlignCenter,'图片缺失')
         if self.isSelected() or self.lift:
@@ -103,7 +106,7 @@ class PictureCanvas(DocumentBoard):
         super().__init__(owner.host,owner)
 
     def hint_lines(self):
-        return ('拖入或粘贴图片，自由摆放','双击查看，右键锁定／解锁','拖动右下角缩放，框选一起移动','拖到上方垃圾桶移除')
+        return ('拖入或粘贴图片','双击查看  右键锁定','右下角缩放  拖至顶部移除')
 
     def add_paths(self,paths,point=None,saved=None):
         self.owner.add_files(paths,point)

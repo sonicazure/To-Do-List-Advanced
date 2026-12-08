@@ -15,7 +15,8 @@ class ClassicStore:
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.path = self.directory / 'todos.json'
-        self.tasks = read_json(self.path) if self.path.exists() else []
+        has_todos = self.path.exists() or self.path.with_name(self.path.name + '.bak').exists()
+        self.tasks = read_json(self.path) if has_todos else []
         if not isinstance(self.tasks, list):
             raise DataError('待办文件格式无效，原文件未修改。')
         ids = set();activity_ids=set()
@@ -34,7 +35,7 @@ class ClassicStore:
             activity_ids.add(key)
         self.daily_path=self.directory/'daily-progress.json'
         self.deleted_day='';self.deleted_keys=set()
-        if self.daily_path.exists():
+        if self.daily_path.exists() or self.daily_path.with_name(self.daily_path.name + '.bak').exists():
             daily=read_json(self.daily_path)
             if (not isinstance(daily,dict) or not isinstance(daily.get('date'),str)
                     or not isinstance(daily.get('deleted'),list)

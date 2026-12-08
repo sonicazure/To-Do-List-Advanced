@@ -1,9 +1,11 @@
 """Equal spine tabs with smooth sub-pixel slide, soft bookmark corners and refined typography."""
+import math
 from functools import lru_cache
-from PySide6.QtCore import Qt, QRectF, QVariantAnimation, QEasingCurve, QTimer, QPointF, QSignalBlocker
-from PySide6.QtGui import QPainter, QPen, QColor, QFontMetrics, QFont, QCursor, QFontDatabase, QDropEvent, QPainterPath
+from PySide6.QtCore import Qt, QRectF, QEasingCurve, QTimer, QPointF, QSignalBlocker
+from PySide6.QtGui import QPainter, QPen, QColor, QFontMetrics, QFont, QCursor, QFontDatabase, QDropEvent, QPainterPath, QPixmap
 from PySide6.QtWidgets import QWidget, QAbstractButton
 from .classic_widgets import native_font, rgba, blend_color
+from .motion_engine import SmoothAnimation
 
 RAIL_WIDTH = 22
 HIT_SLOP = 14
@@ -23,9 +25,10 @@ def tab_family():
     return 'Segoe UI'
 
 
-def tab_font(host, active=False):
+@lru_cache(maxsize=16)
+def _cached_tab_font(font_size, active=False):
     weight = QFont.Weight.DemiBold if active else QFont.Weight.Medium
-    font = native_font(tab_family(), min(9.5, max(8.5, host.font_size - 2.0)),
+    font = native_font(tab_family(), min(9.5, max(8.5, font_size - 2.0)),
                        hinting=QFont.HintingPreference.PreferNoHinting, weight=weight)
     font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 108)
     while font.pointSizeF() > 7.0 and (QFontMetrics(font).horizontalAdvance('TRANSLATOR') > 112
@@ -34,7 +37,32 @@ def tab_font(host, active=False):
     return font
 
 
-def _left_rounded_path(rect, radius=4.0):
+def tab_font(host, active=False):
+    return _cached_tab_font(host.font_size, active)
+
+
+@lru_cache(maxsize=64)
+def _cached_tab_text_pixmap(label_upper: str, font_size: int, active: bool, rgba_int: int, height: int, dpr100: int):
+    dpr = max(1.0, dpr100 / 100.0)
+    pm = QPixmap(math.ceil(RAIL_WIDTH * dpr), math.ceil(height * dpr))
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.GlobalColor.transparent)
+    tp = QPainter(pm)
+    tp.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
+    text_center_x = RAIL_WIDTH / 2.0 + (0.6 if active else 0.0)
+    tp.translate(text_center_x, height / 2.0)
+    tp.rotate(-90)
+    tp.setFont(_cached_tab_font(font_size, active))
+    tp.setPen(QColor.fromRgba(rgba_int))
+    tp.drawText(QRectF(-height / 2.0, -RAIL_WIDTH / 2.0, float(height), float(RAIL_WIDTH)),
+                Qt.AlignmentFlag.AlignCenter, label_upper)
+    tp.end()
+    return pm
+
+
+@lru_cache(maxsize=32)
+def _cached_left_rounded_path(w, h, inset, radius):
+    rect = QRectF(inset, inset, max(0.0, w - 2.0 * inset), max(0.0, h - 2.0 * inset))
     r = min(radius, rect.width() / 2.0, rect.height() / 2.0)
     path = QPainterPath()
     path.moveTo(rect.right(), rect.top())
@@ -45,6 +73,10 @@ def _left_rounded_path(rect, radius=4.0):
     path.lineTo(rect.right(), rect.bottom())
     path.closeSubpath()
     return path
+
+
+def _left_rounded_path(rect, radius=4.0):
+    return _cached_left_rounded_path(round(rect.width(), 2), round(rect.height(), 2), round(rect.left(), 2), radius)
 
 
 class WorkspaceTab(QAbstractButton):
@@ -58,11 +90,11 @@ class WorkspaceTab(QAbstractButton):
         self._keyboard_focus = False
         self._active = None
         self._accent_t = 1.0 if host.active_workspace == key else 0.0
-        self.motion = QVariantAnimation(self)
+        self.motion = SmoothAnimation(self)
         self.motion.setEasingCurve(QEasingCurve.Type.OutQuart)
         self.motion.valueChanged.connect(self.set_offset)
-        self.accent_motion = QVariantAnimation(self)
-        self.accent_motion.setDuration(180)
+        self.accent_motion = SmoothAnimation(self)
+        self.accent_motion.setDuration(170)
         self.accent_motion.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.accent_motion.valueChanged.connect(self._set_accent_t)
         self.open_timer = QTimer(self)
@@ -83,14 +115,10 @@ class WorkspaceTab(QAbstractButton):
     def _set_accent_t(self, value):
         self._accent_t = float(value)
         self.update()
-        self.parentWidget().update()
-        self.host.update(self.parentWidget().geometry())
 
     def set_offset(self, value):
         self._offset = float(value)
         self.update()
-        self.parentWidget().update()
-        self.host.update(self.parentWidget().geometry())
 
     def sync(self, animate=True):
         active = self.host.active_workspace == self.key
@@ -207,10 +235,11 @@ class WorkspaceTab(QAbstractButton):
         p.fillRect(bounds, Qt.transparent)
 
         # Sub-pixel smooth slide (no round() stepping).
+        reveal_scale = getattr(self, '_reveal_scale', 1.0)
         reveal = max(0.0, min(1.0, 1.0 - self._offset / max(1.0, float(RETRACTED_OFFSET))))
         emphasis = max(self._accent_t, reveal * 0.78)
         p.save()
-        p.translate(self._offset, 0.0)
+        p.translate(self._offset + (1.0 - reveal_scale) * RAIL_WIDTH, 0.0)
 
         tab_rect = QRectF(0.0, 0.0, RAIL_WIDTH, float(self.height()))
         tab_path = _left_rounded_path(tab_rect, 4.0)
@@ -236,22 +265,24 @@ class WorkspaceTab(QAbstractButton):
             p.setBrush(Qt.NoBrush)
             p.drawRoundedRect(tab_rect.adjusted(3.5, 3.5, -3.5, -3.5), 2.0, 2.0)
 
-        p.save()
-        text_center_x = RAIL_WIDTH / 2.0 + (0.6 if self._accent_t > 0.5 else 0.0)
-        p.translate(text_center_x, self.height() / 2.0)
-        p.rotate(-90)
-        p.setFont(tab_font(self.host, active=self._accent_t >= 0.5))
         ink = blend_color(theme['sub'], theme['fg'], emphasis)
-        p.setPen(ink)
-        p.drawText(QRectF(-self.height() / 2.0, -RAIL_WIDTH / 2.0, float(self.height()), float(RAIL_WIDTH)),
-                   Qt.AlignCenter, self.label.upper())
-        p.restore()
+        dpr = max(1.0, self.devicePixelRatioF())
+        text_pm = _cached_tab_text_pixmap(
+            self.label.upper(),
+            self.host.font_size,
+            self._accent_t >= 0.5,
+            ink.rgba(),
+            self.height(),
+            round(dpr * 100),
+        )
+        p.drawPixmap(0, 0, text_pm)
         p.restore()
 
-        # Main-window spine join remains crisp even while retracted.
-        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
-        p.fillRect(QRectF(RAIL_WIDTH - 1, 0, 1, self.height()),
-                   rgba(theme['paper_edge'], max(0.6, alpha)))
+        # Main-window spine join remains crisp even while retracted, fading out cleanly during reveal collapse.
+        if reveal_scale > 0.02:
+            p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+            p.fillRect(QRectF(RAIL_WIDTH - 1, 0, 1, self.height()),
+                       rgba(theme['paper_edge'], max(0.6, alpha) * reveal_scale))
 
 
 class WorkspaceTabs(QWidget):
@@ -260,7 +291,30 @@ class WorkspaceTabs(QWidget):
         self.host = host
         self.images = WorkspaceTab(host, 'images', 'Images', self)
         self.translator = WorkspaceTab(host, 'translator', 'Translator', self)
+        self._full_height = 200
+        self._clip_height = None
         self.setAcceptDrops(True)
+
+    @property
+    def full_height(self):
+        return self._full_height
+
+    def set_reveal_clip(self, avail_h, reveal_scale=1.0):
+        """展开/收起期间按功能区实际露出高度同步裁切并同步缩回脊柱，绝不残留悬空侧边栏。"""
+        scale = max(0.0, min(1.0, float(reveal_scale)))
+        for tab in (self.images, self.translator):
+            if getattr(tab, '_reveal_scale', 1.0) != scale:
+                tab._reveal_scale = scale
+                tab.update()
+        if avail_h is None:
+            target_h = self._full_height
+            self._clip_height = None
+        else:
+            target_h = max(0, min(self._full_height, int(avail_h)))
+            self._clip_height = target_h
+        if target_h > 0 and self.height() != target_h:
+            self.resize(HIT_WIDTH, target_h)
+        return target_h
 
     def refresh(self):
         font = tab_font(self.host, active=True)
@@ -270,7 +324,9 @@ class WorkspaceTabs(QWidget):
             length = min(123, max(94, metrics.horizontalAdvance('TRANSLATOR') + 20))
             self.images.setGeometry(0, 0, HIT_WIDTH, length)
             self.translator.setGeometry(0, length + TAB_GAP, HIT_WIDTH, length)
-            self.resize(HIT_WIDTH, 2 * length + TAB_GAP)
+            self._full_height = 2 * length + TAB_GAP
+            if self._clip_height is None:
+                self.resize(HIT_WIDTH, self._full_height)
             self._layout_key = key
         for tab in (self.images, self.translator):
             tab.sync(animate=self.isVisible())

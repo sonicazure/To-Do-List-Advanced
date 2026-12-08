@@ -58,6 +58,10 @@ def standalone_notation(text):
     identifier=r'[A-Z]{1,6}(?:[-/.][A-Z]{1,6})*[-/]?\d+(?:[./-]\d+)*'
     if re.fullmatch(identifier+r'(?:\s+'+identifier+r')*',text):
         return True  # Archive IDs and sector codes carry no prose.
+    if re.fullmatch(r'[-–—\s]*[A-Z]{2,6}(?:-[A-Za-z0-9]{1,6})+',text):
+        return True  # Short hyphenated uppercase codes such as NK-Fu, NK-WW, NK-DS.
+    if re.fullmatch(r'[-–—•·*#/\s]+[A-Z]{2,8}',text):
+        return True  # Punctuation-prefixed OCR/table acronyms such as - --WBSU.
     if (re.search(r'\d',text) and re.fullmatch(r'[A-Z0-9\s,;:/().–—-]+',text)
             and all(len(word)==1 for word in re.findall(r'[A-Z]+',text))):
         return True  # Figure/table keys such as A 1–4 B 5–6, never a sentence.
@@ -197,7 +201,25 @@ def restore_translation_links(text,tokens):
 
 SOURCE_QUOTATION = re.compile(r'“[^“”]+”|«[^«»]+»|"[^"]+"|「[^「」]+」|『[^『』]+』')
 TRANSLATED_QUOTATION = re.compile(SOURCE_QUOTATION.pattern+r'|《[^《》]+》|〈[^〈〉]+〉')
-EDITORIAL_INSERTION = re.compile(r'\[[^\[\]]*[^\W\d_][^\[\]]*\]|［[^［］]+］|〔[^〔〕]+〕')
+EDITORIAL_INSERTION = re.compile(r'\[[^\[\]]*[^\W\d_][^\[\]]*\]|［[^［］]+］|〔[^〔〕]+〕|【[^【】]+】')
+ABBREV_EXPANSION_RE = re.compile(r'\b[A-Z]{2,}(?:[/-][A-Z]{2,})*\s*\[[^\[\]]*[^\W\d_][^\[\]]*\]')
+_AUTHOR_PART = r"(?:[A-Z]\.\s*)*[A-ZÀ-ÖØ-Þ][^\W\d_]+(?:[’'-][^\W\d_]+)*"
+_AUTHOR_JOIN = r"(?:\s*[,、]\s*(?:and\s+|&\s+|和\s*|与\s*|以及\s*)?|\s+(?:and|&)\s+|\s*(?:和|与|以及)\s*|\s+)"
+_AUTHOR_LIST = rf"{_AUTHOR_PART}(?:{_AUTHOR_JOIN}{_AUTHOR_PART}){{0,6}}(?:\s+et al\.)?"
+_YEAR_TOKEN = r"(?:1[5-9]\d{2}|20\d{2})[a-z]?"
+NARRATIVE_CITATION_RE = re.compile(
+    rf"{_AUTHOR_LIST}\s*(?:"
+    rf"[(（][^()（）\n]{{0,80}}{_YEAR_TOKEN}[^()（）\n]{{0,80}}[)）]"
+    rf"|{_YEAR_TOKEN}(?:\s*[,;]\s*{_YEAR_TOKEN})*"
+    rf")"
+)
+CJK_GLOSS_RE = re.compile(r'(?<=[\u3400-\u4dbf\u4e00-\u9fff”」』》])[(（][^()（）\n]{1,80}[)）]')
+
+
+def _strip_retained_foreign_citations(text):
+    """Strip legitimate foreign author-year citations and brief CJK-attached glosses."""
+    text = NARRATIVE_CITATION_RE.sub('', text)
+    return CJK_GLOSS_RE.sub('', text)
 
 
 def validate_prose_layout(source, translation):
@@ -205,7 +227,8 @@ def validate_prose_layout(source, translation):
     source, translation = prose_text(source).strip(), prose_text(translation).strip()
     if len(TRANSLATED_QUOTATION.findall(translation)) < len(SOURCE_QUOTATION.findall(source)):
         raise ValueError('译文遗漏引文或书名的界定标记，请完整翻译并保留引文边界。')
-    if len(EDITORIAL_INSERTION.findall(translation)) < len(EDITORIAL_INSERTION.findall(source)):
+    required_insertions = EDITORIAL_INSERTION.findall(ABBREV_EXPANSION_RE.sub('', source))
+    if len(EDITORIAL_INSERTION.findall(translation)) < len(required_insertions):
         raise ValueError('译文遗漏原文方括号内的补充说明。')
     if (len(re.findall(r'[^\W\d_]+',source))>=20
             and re.search(r'[.!?][”»」』"\)\]]*$',source)
@@ -230,7 +253,7 @@ def validate_translation(source, translated):
     if latin >= 2 and not chinese:
         raise ValueError('翻译服务未返回可用的中文译文；该片段已被判定为需要翻译的文字。')
     if latin >= 20:
-        remaining = len(foreign_letters(result))
+        remaining = len(foreign_letters(_strip_retained_foreign_citations(result)))
         if remaining > max(30, chinese*4):
             raise ValueError('译文仍主要是外文，可能只翻译了开头或仅给原文加了中文标签。')
     words=len(re.findall(r'[^\W\d_]+',original))

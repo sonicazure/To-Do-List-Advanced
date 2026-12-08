@@ -11,7 +11,8 @@ class CardDrag:
         self._last_global = None
         self._scroll_speed = 0
         self._scroll_timer = QTimer(host)
-        self._scroll_timer.setInterval(25)
+        self._scroll_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._scroll_timer.setInterval(14)
         self._scroll_timer.timeout.connect(self._auto_scroll_step)
 
     def begin(self, card):
@@ -52,12 +53,12 @@ class CardDrag:
         edge = 24
         if local.y() < edge:
             depth = max(1, edge - local.y())
-            self._scroll_speed = -max(4, min(18, round(depth * 0.75)))
+            self._scroll_speed = -max(3, min(11, round(depth * 0.45)))
             if not self._scroll_timer.isActive():
                 self._scroll_timer.start()
         elif local.y() > viewport.height() - edge:
             depth = max(1, local.y() - (viewport.height() - edge))
-            self._scroll_speed = max(4, min(18, round(depth * 0.75)))
+            self._scroll_speed = max(3, min(11, round(depth * 0.45)))
             if not self._scroll_timer.isActive():
                 self._scroll_timer.start()
         else:
@@ -70,7 +71,9 @@ class CardDrag:
         if card is None:
             return
         point = self.host.content.mapFromGlobal(global_point)
-        card.move(0, max(0, min(point.y() - self.offset, self.host.content.height() - card.height())))
+        new_y = max(0, min(point.y() - self.offset, self.host.content.height() - card.height()))
+        if new_y != card.y():
+            card.move(0, new_y)
         rows = self.host.cards
         index = rows.index(card)
         positions = {}
@@ -97,7 +100,7 @@ class CardDrag:
         for row in rows:
             if row is not card:
                 destination = QPoint(0, y)
-                if row.motion.endValue() != destination or row.motion.state() != row.motion.State.Running:
+                if row.pos() != destination and (row.motion.endValue() != destination or row.motion.state() != row.motion.State.Running):
                     row.motion.stop()
                     row.motion.setStartValue(row.pos())
                     row.motion.setEndValue(destination)

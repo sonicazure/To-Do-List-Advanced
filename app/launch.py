@@ -1,18 +1,38 @@
 """GUI entry used by the small native Windows launcher."""
-import sys,os,traceback,json
-from product_paths import DATA_ROOT,PRODUCT_ROOT
+import sys, os, traceback, json
+from atomic_io import atomic_write_text, sha256_file
+from product_paths import DATA_ROOT, PRODUCT_ROOT
+
+
+def _app_version():
+    try:
+        data = json.loads((PRODUCT_ROOT / 'product.json').read_text(encoding='utf-8'))
+        if isinstance(data, dict) and data.get('version'):
+            return str(data['version'])
+    except (OSError, ValueError):
+        pass
+    return '2.2.0'
+
 
 def main():
     # A diagnostic run validates imports without creating personal state.
     if '--diagnose' in sys.argv:
         from PySide6.QtCore import qVersion
-        import openai,pymupdf,onnxruntime,rapidocr_onnxruntime
+        import openai, pymupdf, onnxruntime, rapidocr_onnxruntime
         from model_settings import catalog
-        from pdf_extract import LATIN_MODEL,LATIN_MODEL_SHA256
-        import hashlib
-        assert hashlib.sha256(LATIN_MODEL.read_bytes()).hexdigest()==LATIN_MODEL_SHA256
-        destination=DATA_ROOT/'logs/diagnostics.json';destination.parent.mkdir(parents=True,exist_ok=True)
-        destination.write_text(json.dumps({'status':'ok','version':'2.1.0','python':sys.version.split()[0],'qt':qVersion(),'providers':len(catalog())},ensure_ascii=False,indent=2),encoding='utf-8')
+        from pdf_extract import LATIN_MODEL, LATIN_MODEL_SHA256
+        if not LATIN_MODEL.is_file() or sha256_file(LATIN_MODEL) != LATIN_MODEL_SHA256:
+            raise ValueError(f'拉丁语系 OCR 模型缺失或校验失败：{LATIN_MODEL}')
+        destination = DATA_ROOT / 'logs/diagnostics.json'
+        payload = {
+            'status': 'ok',
+            'version': _app_version(),
+            'python': sys.version.split()[0],
+            'qt': qVersion(),
+            'providers': len(catalog()),
+            'latin_model_verified': True,
+        }
+        atomic_write_text(destination, json.dumps(payload, ensure_ascii=False, indent=2), backup=False, fsync=True)
         return 0
     if '--tasks' in sys.argv:
         from PySide6.QtWidgets import QApplication

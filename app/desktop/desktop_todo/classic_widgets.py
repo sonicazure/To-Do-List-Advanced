@@ -1,12 +1,20 @@
-"""Original square cards and amber controls, painted at native device resolution."""
+"""Original square cards and amber controls, painted at native device resolution.
+
+性能优化：
+- 全量缓存系统字体族、高 DPI 检测、QFont 模板、颜色 RGB 解析与 Editorial 色板；
+- ClassicIcon / ClassicSwitch / ClassicCard 全部接入高刷帧同步动画 SmoothAnimation；
+- ClassicCard 缓存圆角路径与文本基准 Y，并原生绘制卡片淡出透明度（零 QGraphicsOpacityEffect 离屏拷屏）；
+- AlphaNotice 支持离屏快照单次 blit 淡入淡出，彻底消灭通知栏动画时的 CPU 软件混合开销。
+"""
 import math
 from functools import lru_cache
-from PySide6.QtCore import Qt, QRectF, QTimer, QPropertyAnimation, QEasingCurve, QVariantAnimation, QEvent, QSignalBlocker
+from PySide6.QtCore import Qt, QRectF, QTimer, QEasingCurve, QEvent, QSignalBlocker, QPoint
 from PySide6.QtGui import (QPainter, QColor, QPen, QFont, QFontMetrics, QFontMetricsF, QTextDocument,
-                           QTextOption, QAbstractTextDocumentLayout, QPalette, QPainterPath, QFontDatabase)
+                           QTextOption, QAbstractTextDocumentLayout, QPalette, QPainterPath, QFontDatabase, QPixmap, QRegion)
 from PySide6.QtWidgets import QWidget, QAbstractButton, QPlainTextEdit, QApplication, QLabel, QSizePolicy, QFrame
 from .icons import paint_icon
 from .classic_metrics import CARD_PADDING_Y, TITLE_SIZE, TRANSLATION_HEADER_HEIGHT, CARD_CIRCLE_LEFT
+from .motion_engine import SmoothAnimation
 
 SELECTION_BLUE = '#0078D7'
 CARD_RIGHT_SPACE = 28
@@ -17,6 +25,7 @@ def _available_families():
     return set(QFontDatabase.families())
 
 
+@lru_cache(maxsize=1)
 def _is_high_dpi():
     app = QApplication.instance()
     if app is None:
@@ -39,13 +48,14 @@ def _bold_cjk_family():
     return 'DengXian'
 
 
-def bold_ui_font(size, *, hinting=None):
+@lru_cache(maxsize=64)
+def _cached_bold_ui_font(size_key, hinting):
     family = _bold_cjk_family()
     font = QFont(family)
-    if isinstance(size, float):
-        font.setPointSizeF(size)
+    if isinstance(size_key, float):
+        font.setPointSizeF(size_key)
     else:
-        font.setPointSize(size)
+        font.setPointSize(size_key)
     font.setWeight(QFont.Weight.DemiBold if family == 'STZhongsong' else QFont.Weight.Bold)
     font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
     if hinting is None:
@@ -55,28 +65,35 @@ def bold_ui_font(size, *, hinting=None):
     return font
 
 
-def native_font(family, size, bold=False, *, hinting=None, weight=None):
-    # Replace harsh synthetic/YaHei bold across the UI with Noto Serif SC SemiBold,
-    # while leaving dedicated Latin display/tag fonts untouched.
+def bold_ui_font(size, *, hinting=None):
+    return QFont(_cached_bold_ui_font(size, hinting))
+
+
+@lru_cache(maxsize=128)
+def _cached_native_font(family, size_key, bold, hinting, weight):
     is_dedicated_latin = family in ('Bodoni MT', 'Sitka Banner', 'Georgia') or family.startswith('Segoe UI Variable')
     wants_bold = bool(bold) or (weight is not None and weight >= QFont.Weight.DemiBold)
     if wants_bold and not is_dedicated_latin:
-        return bold_ui_font(size, hinting=hinting)
+        return _cached_bold_ui_font(size_key, hinting)
     font = QFont(family)
-    if isinstance(size, float):
-        font.setPointSizeF(size)
+    if isinstance(size_key, float):
+        font.setPointSizeF(size_key)
     else:
-        font.setPointSize(size)
+        font.setPointSize(size_key)
     if weight is not None:
         font.setWeight(weight)
     else:
-        font.setBold(bold)
+        font.setBold(bool(bold))
     font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
     if hinting is None:
         hinting = (QFont.HintingPreference.PreferNoHinting if _is_high_dpi()
                    else QFont.HintingPreference.PreferVerticalHinting)
     font.setHintingPreference(hinting)
     return font
+
+
+def native_font(family, size, bold=False, *, hinting=None, weight=None):
+    return QFont(_cached_native_font(family, size, bool(bold), hinting, weight))
 
 
 @lru_cache(maxsize=1)
@@ -88,7 +105,8 @@ def _title_family():
     return 'Bodoni MT'
 
 
-def classic_title_font():
+@lru_cache(maxsize=1)
+def _cached_classic_title_font():
     family = _title_family()
     size = 15.5 if family == 'Bodoni MT' else float(TITLE_SIZE)
     weight = QFont.Weight.DemiBold if family in ('Bodoni MT', 'Sitka Banner') else QFont.Weight.Bold
@@ -97,22 +115,58 @@ def classic_title_font():
     return font
 
 
+def classic_title_font():
+    return QFont(_cached_classic_title_font())
+
+
+@lru_cache(maxsize=32)
+def _cached_title_left(char, font_key):
+    font = QFont()
+    font.fromString(font_key)
+    return CARD_CIRCLE_LEFT - QFontMetricsF(font).leftBearing(char)
+
+
 def classic_title_left(text, font=None):
     """Align the visible title edge with the todo completion circles."""
-    return CARD_CIRCLE_LEFT - QFontMetricsF(font or classic_title_font()).leftBearing(text[:1] or 'T')
+    f = font or _cached_classic_title_font()
+    return _cached_title_left(text[:1] or 'T', f.toString())
+
+
+@lru_cache(maxsize=256)
+def _parse_rgb_tuple(value):
+    c = QColor(value)
+    return (c.red(), c.green(), c.blue(), c.alpha())
+
+
+def _color_rgba_tuple(value):
+    if isinstance(value, str):
+        return _parse_rgb_tuple(value)
+    if isinstance(value, QColor):
+        return (value.red(), value.green(), value.blue(), value.alpha())
+    c = QColor(value)
+    return (c.red(), c.green(), c.blue(), c.alpha())
 
 
 def blend_color(start, end, factor):
     t = max(0.0, min(1.0, float(factor)))
-    a, b = QColor(start), QColor(end)
-    result = QColor()
-    result.setRgbF(
-        a.redF() + (b.redF() - a.redF()) * t,
-        a.greenF() + (b.greenF() - a.greenF()) * t,
-        a.blueF() + (b.blueF() - a.blueF()) * t,
-        a.alphaF() + (b.alphaF() - a.alphaF()) * t,
+    if t <= 0.0:
+        return QColor(start)
+    if t >= 1.0:
+        return QColor(end)
+    ar, ag, ab, aa = _color_rgba_tuple(start)
+    br, bg, bb, ba = _color_rgba_tuple(end)
+    return QColor(
+        round(ar + (br - ar) * t),
+        round(ag + (bg - ag) * t),
+        round(ab + (bb - ab) * t),
+        round(aa + (ba - aa) * t),
     )
-    return result
+
+
+def rgba(value, opacity):
+    a = round(max(0.0, min(1.0, float(opacity))) * 255)
+    r, g, b, _ = _color_rgba_tuple(value)
+    return QColor(r, g, b, a)
 
 
 class ClassicModuleTitle(QLabel):
@@ -124,9 +178,15 @@ class ClassicModuleTitle(QLabel):
         self.setFixedHeight(TRANSLATION_HEADER_HEIGHT)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.setMinimumWidth(0)
+        self._cached_left = None
+        self._cached_key = None
 
     def text_left(self):
-        return classic_title_left(self.text(), self.font())
+        key = (self.text(), self.font().toString())
+        if key != self._cached_key:
+            self._cached_key = key
+            self._cached_left = classic_title_left(self.text(), self.font())
+        return self._cached_left
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -137,12 +197,6 @@ class ClassicModuleTitle(QLabel):
         left = self.text_left()
         painter.drawText(QRectF(left, 0, max(0, self.width() - left - 32), self.height()),
                          Qt.AlignLeft | Qt.AlignVCenter, self.text())
-
-
-def rgba(value, opacity):
-    result = QColor(value)
-    result.setAlphaF(max(0, min(1, opacity)))
-    return result
 
 
 def text_button_style(theme, flat=False):
@@ -159,7 +213,7 @@ class ClassicIcon(QAbstractButton):
         self.host, self.name = host, name
         self._hovered = False
         self._hover_t = 0.0
-        self._hover_anim = QVariantAnimation(self)
+        self._hover_anim = SmoothAnimation(self)
         self._hover_anim.setDuration(100)
         self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._hover_anim.valueChanged.connect(self._set_hover_t)
@@ -179,7 +233,7 @@ class ClassicIcon(QAbstractButton):
 
     def _animate_hover(self, target):
         target = float(target)
-        if abs(target - self._hover_t) < 0.001 and self._hover_anim.state() != QVariantAnimation.State.Running:
+        if abs(target - self._hover_t) < 0.001 and self._hover_anim.state() != SmoothAnimation.State.Running:
             return
         self._hover_anim.stop()
         with QSignalBlocker(self._hover_anim):
@@ -208,7 +262,6 @@ class ClassicIcon(QAbstractButton):
         if hovered != self._hovered:
             self._hovered = hovered
             self._animate_hover(1.0 if hovered else 0.0)
-        self.setCursor(Qt.PointingHandCursor if self.isEnabled() else Qt.ArrowCursor)
         super().mouseMoveEvent(event)
 
     def paintEvent(self, event):
@@ -234,26 +287,28 @@ class ClassicIcon(QAbstractButton):
         paint_icon(p, self.name, QRectF(3, 3, 18, 18), color, 1.35)
 
 
+_EDITORIAL_DARK = dict(
+    bg='#1F2227', surface='#282C33', tint='#24282F',
+    border='#3A404B', soft='#2E343E', fg='#EDEAE3', sub='#9398A2',
+    ink_bg='#EDEAE3', ink_fg='#1F2227', ink_hover='#FFFFFF',
+    switch_on='#EDEAE3', switch_off='#3B414D', switch_knob_on='#1F2227', switch_knob_off='#D5D2CA',
+    amber='#F2A32B', amber_soft='#3A3122',
+    ok='#58B87E', ok_soft='#213328',
+    err='#E06B60', err_soft='#3A2424',
+)
+_EDITORIAL_LIGHT = dict(
+    bg='#FAF8F3', surface='#FFFFFF', tint='#F2EFE8',
+    border='#DED9CE', soft='#EAE5DC', fg='#2B2925', sub='#777166',
+    ink_bg='#2B2925', ink_fg='#FAF8F3', ink_hover='#3E3B35',
+    switch_on='#2B2925', switch_off='#D5D0C6', switch_knob_on='#FFFFFF', switch_knob_off='#FFFFFF',
+    amber='#DF8F17', amber_soft='#FDF2DF',
+    ok='#3E9E63', ok_soft='#EBF5EF',
+    err='#C34C41', err_soft='#FCECEB',
+)
+
+
 def editorial_palette(theme_name):
-    if theme_name == '暗色':
-        return dict(
-            bg='#1F2227', surface='#282C33', tint='#24282F',
-            border='#3A404B', soft='#2E343E', fg='#EDEAE3', sub='#9398A2',
-            ink_bg='#EDEAE3', ink_fg='#1F2227', ink_hover='#FFFFFF',
-            switch_on='#EDEAE3', switch_off='#3B414D', switch_knob_on='#1F2227', switch_knob_off='#D5D2CA',
-            amber='#F2A32B', amber_soft='#3A3122',
-            ok='#58B87E', ok_soft='#213328',
-            err='#E06B60', err_soft='#3A2424',
-        )
-    return dict(
-        bg='#FAF8F3', surface='#FFFFFF', tint='#F2EFE8',
-        border='#DED9CE', soft='#EAE5DC', fg='#2B2925', sub='#777166',
-        ink_bg='#2B2925', ink_fg='#FAF8F3', ink_hover='#3E3B35',
-        switch_on='#2B2925', switch_off='#D5D0C6', switch_knob_on='#FFFFFF', switch_knob_off='#FFFFFF',
-        amber='#DF8F17', amber_soft='#FDF2DF',
-        ok='#3E9E63', ok_soft='#EBF5EF',
-        err='#C34C41', err_soft='#FCECEB',
-    )
+    return _EDITORIAL_DARK if theme_name == '暗色' else _EDITORIAL_LIGHT
 
 
 class ClassicSwitch(QAbstractButton):
@@ -261,7 +316,7 @@ class ClassicSwitch(QAbstractButton):
         super().__init__()
         self.host = host
         self._knob = 0.0
-        self._knob_anim = QVariantAnimation(self)
+        self._knob_anim = SmoothAnimation(self)
         self._knob_anim.setDuration(120)
         self._knob_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._knob_anim.valueChanged.connect(self._set_knob)
@@ -313,12 +368,51 @@ class ClassicSwitch(QAbstractButton):
 
 
 class AlphaNotice(QWidget):
+    """原生支持离屏快照单次 blit 淡入淡出的通知条，零 QGraphicsOpacityEffect 开销。"""
     def __init__(self, host):
         super().__init__(host)
         self.host = host
+        self._fade_opacity = 1.0
+        self._snapshot = None
 
-    def paintEvent(self, event):
-        painter = QPainter(self)
+    def begin_fade_snapshot(self):
+        if self.width() <= 0 or self.height() <= 0:
+            self._snapshot = None
+            return
+        if self.layout():
+            self.layout().activate()
+        dpr = max(1.0, self.devicePixelRatioF())
+        pix = QPixmap(round(self.width() * dpr), round(self.height() * dpr))
+        pix.setDevicePixelRatio(dpr)
+        pix.fill(Qt.transparent)
+        self._snapshot = None
+        saved_op = self._fade_opacity
+        self._fade_opacity = 1.0
+        p = QPainter(pix)
+        self._paint_chrome(p)
+        self.render(p, QPoint(), QRegion(), QWidget.DrawChildren)
+        p.end()
+        self._fade_opacity = saved_op
+        self._snapshot = pix
+        for child in self.findChildren(QWidget):
+            if child.parentWidget() is self:
+                child.setProperty('_notice_was_visible', not child.isHidden())
+                child.hide()
+
+    def end_fade_snapshot(self, keep_visible=True):
+        had_snap = self._snapshot is not None
+        self._snapshot = None
+        if had_snap and keep_visible:
+            for child in self.findChildren(QWidget):
+                if child.parentWidget() is self and child.property('_notice_was_visible'):
+                    child.show()
+        self.update()
+
+    def set_fade_opacity(self, value):
+        self._fade_opacity = max(0.0, min(1.0, float(value)))
+        self.update()
+
+    def _paint_chrome(self, painter):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = QRectF(self.rect())
         path = QPainterPath()
@@ -329,6 +423,17 @@ class AlphaNotice(QWidget):
         painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
         painter.setPen(QPen(rgba(self.host.theme['border'], min(1, self.host.opacity / 100 + .2) * 0.8), 1))
         painter.drawRoundedRect(rect.adjusted(.5, .5, -.5, -.5), 4, 4)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        if self._snapshot is not None:
+            painter.setCompositionMode(QPainter.CompositionMode_Source)
+            painter.fillRect(self.rect(), Qt.transparent)
+            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+            painter.setOpacity(self._fade_opacity)
+            painter.drawPixmap(0, 0, self._snapshot)
+            return
+        self._paint_chrome(painter)
 
 
 class InlineEdit(QPlainTextEdit):
@@ -352,8 +457,6 @@ class InlineEdit(QPlainTextEdit):
         self.textChanged.connect(self.card.on_editor_text_changed)
 
     def content_height(self, width):
-        # QPlainTextDocumentLayout.documentSize().height() is in line units, not pixels.
-        # Measure with a matching QTextDocument so edit height matches static card height exactly.
         self._measure.setDefaultFont(self.font())
         self._measure.setPlainText(self.toPlainText() or ' ')
         self._measure.setTextWidth(max(40, width))
@@ -392,12 +495,19 @@ class ClassicCard(QWidget):
         self.hover = False
         self.delete_hover = False
         self._hover_t = 0.0
-        self._hover_anim = QVariantAnimation(self)
+        self._card_opacity = 1.0
+        self._cached_origin_key = None
+        self._cached_origin_y = float(CARD_PADDING_Y)
+        self._cached_path_size = None
+        self._cached_rounded_path = None
+        self._text_pixmap = None
+        self._text_pixmap_key = None
+        self._hover_anim = SmoothAnimation(self)
         self._hover_anim.setDuration(90)
         self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._hover_anim.valueChanged.connect(self._set_hover_t)
         self.flash_strength = 0.0
-        self.flash = QVariantAnimation(self)
+        self.flash = SmoothAnimation(self)
         self.flash.setDuration(850)
         self.flash.setStartValue(0.0)
         self.flash.setKeyValueAt(.18, 1.0)
@@ -406,8 +516,8 @@ class ClassicCard(QWidget):
         self.pressed = False
         self.press_circle = False
         self.drop_after = False
-        self.motion = QPropertyAnimation(self, b'pos', self)
-        self.motion.setDuration(200)
+        self.motion = SmoothAnimation(self, target=self, prop=b'pos')
+        self.motion.setDuration(190)
         self.motion.setEasingCurve(QEasingCurve.Type.OutQuart)
         self.click_timer = QTimer(self)
         self.click_timer.setSingleShot(True)
@@ -416,6 +526,10 @@ class ClassicCard(QWidget):
         self.hold_timer.setSingleShot(True)
         self.hold_timer.timeout.connect(self.begin_drag)
         self.refresh()
+
+    def set_card_opacity(self, value):
+        self._card_opacity = max(0.0, min(1.0, float(value)))
+        self.update()
 
     def _set_hover_t(self, value):
         self._hover_t = float(value)
@@ -438,6 +552,9 @@ class ClassicCard(QWidget):
     def refresh(self):
         self.layout_revision = getattr(self, 'layout_revision', 0) + 1
         self._height_width = None
+        self._cached_origin_key = None
+        self._text_pixmap = None
+        self._text_pixmap_key = None
         font = native_font(self.host.font_family, self.host.font_size, self.host.font_bold)
         font.setStrikeOut(bool(self.task['done']))
         self.doc.setDefaultFont(font)
@@ -462,6 +579,7 @@ class ClassicCard(QWidget):
             return self._cached_height
         self.doc.setTextWidth(max(40, width - self.text_left - CARD_RIGHT_SPACE))
         self._height_width = width
+        self._cached_origin_key = None
         self._cached_height = math.ceil(max(self.doc.size().height(), self.check_size)) + 2 * CARD_PADDING_Y
         return self._cached_height
 
@@ -469,11 +587,19 @@ class ClassicCard(QWidget):
         if self.editor is not None:
             text_width = max(40, self.width() - self.text_left - CARD_RIGHT_SPACE)
             content_h = self.editor.content_height(text_width)
-        else:
+            if content_h <= self.first_line_height + 2.0:
+                return (self.height() - content_h) / 2.0
+            return float(CARD_PADDING_Y)
+        key = (self.width(), self.height(), self.layout_revision)
+        if key != self._cached_origin_key:
             content_h = self.doc.size().height()
-        if content_h <= self.first_line_height + 2.0:
-            return (self.height() - content_h) / 2.0
-        return float(CARD_PADDING_Y)
+            self._cached_origin_y = (
+                (self.height() - content_h) / 2.0
+                if content_h <= self.first_line_height + 2.0
+                else float(CARD_PADDING_Y)
+            )
+            self._cached_origin_key = key
+        return self._cached_origin_y
 
     def circle_rect(self):
         # Strictly center the amber circle with the optical midline of the first line of text.
@@ -496,33 +622,67 @@ class ClassicCard(QWidget):
         self.flash.stop()
         self.flash.start()
 
+    def _rounded_path(self):
+        sz = (self.width(), self.height())
+        if sz != self._cached_path_size or self._cached_rounded_path is None:
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(0.0, 0.0, float(sz[0]), float(sz[1])), 3.0, 3.0)
+            self._cached_rounded_path = path
+            self._cached_path_size = sz
+        return self._cached_rounded_path
+
+    def _get_text_pixmap(self, color_hex):
+        dpr = max(1.0, self.devicePixelRatioF())
+        key = (self.width(), self.layout_revision, color_hex, round(dpr * 100))
+        if self._text_pixmap is not None and self._text_pixmap_key == key:
+            return self._text_pixmap
+        sz = self.doc.size()
+        w = max(1, math.ceil(sz.width()) + 2)
+        h = max(1, math.ceil(sz.height()) + 2)
+        pm = QPixmap(math.ceil(w * dpr), math.ceil(h * dpr))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        tp = QPainter(pm)
+        tp.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
+        context = QAbstractTextDocumentLayout.PaintContext()
+        context.palette.setColor(QPalette.ColorRole.Text, QColor(color_hex))
+        self.doc.documentLayout().draw(tp, context)
+        tp.end()
+        self._text_pixmap = pm
+        self._text_pixmap_key = key
+        return pm
+
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
+        if self._card_opacity <= 0.001:
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            p.fillRect(event.rect(), Qt.transparent)
+            return
         th, alpha = self.host.theme, self.host.opacity / 100
         rect = QRectF(self.rect())
-        radius = 3.0
-        rounded = QPainterPath()
-        rounded.addRoundedRect(rect, radius, radius)
+        rounded = self._rounded_path()
+        card_op = self._card_opacity
 
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-        p.fillRect(self.rect(), Qt.transparent)
+        p.fillRect(event.rect(), Qt.transparent)
         dragging = self.host.card_drag.card is self
         hover_mix = 1.0 if dragging else self._hover_t
-        background_alpha = max(1 / 255, min(1, alpha + (.2 if dragging else .2 * self.flash_strength)))
-        resting = blend_color(th['paper'], th['bg'], 0.38) if self.task['done'] else QColor(th['paper'])
+        background_alpha = max(1 / 255, min(1, alpha + (.2 if dragging else .2 * self.flash_strength))) * card_op
+        resting = blend_color(th['paper'], th['bg'], 0.38) if self.task['done'] else th['paper']
         background = blend_color(resting, th['hover'], hover_mix)
-        tint = QColor(th['accent'])
-        mix = .25 * self.flash_strength
-        background.setRgbF(*(background.getRgbF()[i] * (1 - mix) + tint.getRgbF()[i] * mix for i in range(3)))
+        if self.flash_strength > 0.001:
+            background = blend_color(background, th['accent'], .25 * self.flash_strength)
         p.fillPath(rounded, rgba(background, background_alpha))
 
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        if card_op < 0.999:
+            p.setOpacity(card_op)
         border_color = th['accent'] if dragging else th['card_border']
         border_alpha = min(1.0, alpha + 0.25) if dragging else alpha * (0.75 if self.task['done'] else 1.0)
         p.setPen(QPen(rgba(border_color, border_alpha), 1))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRoundedRect(rect.adjusted(.5, .5, -.5, -.5), radius, radius)
+        p.drawRoundedRect(rect.adjusted(.5, .5, -.5, -.5), 3.0, 3.0)
 
         circle = self.circle_rect()
         ink = th['sub'] if self.task['done'] else th['accent']
@@ -534,15 +694,12 @@ class ClassicCard(QWidget):
         p.drawEllipse(circle.adjusted(2.4, 2.4, -2.4, -2.4))
 
         if self.editor is None:
-            context = QAbstractTextDocumentLayout.PaintContext()
-            context.palette.setColor(QPalette.ColorRole.Text, QColor(th['sub'] if self.task['done'] else th['fg']))
-            p.save()
-            p.translate(self.text_left, round(self._text_origin_y()))
-            self.doc.documentLayout().draw(p, context)
-            p.restore()
+            text_color = th['sub'] if self.task['done'] else th['fg']
+            pm = self._get_text_pixmap(text_color)
+            p.drawPixmap(self.text_left, round(self._text_origin_y()), pm)
         if self._hover_t > 0.02 and not dragging and self.editor is None:
             p.save()
-            p.setOpacity(self._hover_t)
+            p.setOpacity(self._hover_t * card_op)
             paint_icon(p, 'close', self.delete_rect().adjusted(4, 4, -4, -4), th['accent'] if self.delete_hover else th['sub'])
             p.restore()
 

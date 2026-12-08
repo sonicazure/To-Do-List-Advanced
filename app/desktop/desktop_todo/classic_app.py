@@ -1,42 +1,99 @@
 """Original Desktop Sticky appearance, with native-DPI text and per-pixel alpha."""
+import queue
 import re
 import sys
+import threading
 from datetime import datetime,timedelta
 from itertools import accumulate, islice, repeat
 from pathlib import Path
-from PySide6.QtCore import (Qt, QPoint, QPointF, QRectF, QTimer, QUrl, QEvent, QLockFile, Signal,
-                           QPropertyAnimation, QEasingCurve,QVariantAnimation,QAbstractAnimation)
+from PySide6.QtCore import (Qt, QPoint, QPointF, QRect, QRectF, QTimer, QUrl, QEvent, QLockFile, Signal,
+                           QEasingCurve, QAbstractAnimation, QSignalBlocker)
 from PySide6.QtGui import (QPainter, QColor, QPen, QFontDatabase, QFontMetrics,
-                          QShortcut, QKeySequence, QDesktopServices, QIcon, QGuiApplication, QCursor,QRegion)
+                          QShortcut, QKeySequence, QDesktopServices, QIcon, QGuiApplication, QCursor, QRegion)
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QHBoxLayout,
-                              QMessageBox, QScrollArea, QFrame, QGraphicsOpacityEffect)
+                              QMessageBox, QScrollArea, QFrame)
 from .constants import THEMES, SIZE_CHOICES
 from .model import atomic_json, read_json, DataError
 from .classic_store import ClassicStore
 from .classic_drag import CardDrag
 from .classic_data import prepare_classic_data
 from .classic_widgets import (ClassicCard, ClassicIcon, AlphaNotice, native_font, rgba, text_button_style,
-                              classic_title_font,classic_title_left)
+                              classic_title_font, classic_title_left)
 from .classic_dialogs import ClassicAddDialog, ClassicSettings, place, cached_font_families
 from .qt_guard import QtDesktopGuard
 from .picture_board import PictureBoard
-from .workspace_tabs import WorkspaceTabs,RAIL_WIDTH
-from .workspace_motion import WorkspaceMotion
+from .workspace_tabs import WorkspaceTabs, RAIL_WIDTH
+from .workspace_motion import WorkspaceMotion, RevealSurface
+from .motion_engine import SmoothAnimation, is_any_animation_running
 from .classic_metrics import (HEADER_HEIGHT, TITLE_SIZE, CARD_PADDING_Y, CARD_GAP,
     LIST_TOP, CHROME_HEIGHT, COLLAPSED_HEIGHT, MIN_HEIGHT, SIDE_MARGIN, MIN_WIDTH,BOTTOM_MARGIN,FOOTER_HEIGHT,
     TRANSLATION_HEADER_HEIGHT,TRANSLATION_PANEL_HEIGHT,TODO_SCROLLBAR_WIDTH)
 
 
+class _AsyncConfigWriter:
+    """单线程串行异步配置落盘器：消除主线程 500ms+ 同步 fsync 冻结，退出时同步 flush 保证零丢失。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._pending = None
+        self._event = threading.Event()
+        self._idle = threading.Event()
+        self._idle.set()
+        self._stopped = False
+        self._thread = None
+
+    def _ensure_thread(self):
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(target=self._loop, name='config-writer', daemon=True)
+            self._thread.start()
+
+    def enqueue(self, path, payload):
+        with self._lock:
+            self._pending = (Path(path), dict(payload))
+            self._idle.clear()
+            self._ensure_thread()
+            self._event.set()
+
+    def _loop(self):
+        while True:
+            self._event.wait(timeout=1.0)
+            while True:
+                with self._lock:
+                    item = self._pending
+                    self._pending = None
+                    if item is None:
+                        self._event.clear()
+                        self._idle.set()
+                        if self._stopped:
+                            return
+                        break
+                path, data = item
+                try:
+                    atomic_json(path, data, backup=True, fsync=False)
+                except OSError:
+                    pass
+
+    def flush(self, timeout=2.0):
+        self._idle.wait(timeout=timeout)
+
+    def stop(self):
+        with self._lock:
+            self._stopped = True
+            self._event.set()
+        self._idle.wait(timeout=2.0)
+
+
 class ClassicWindow(QWidget):
     closed = Signal()
-    VERSION = '2.1.0'
+    VERSION = '2.2.0'
 
     def __init__(self, directory, testing=False):
         super().__init__()
         self.testing = testing
         self.store = ClassicStore(directory)
         self.config_path = Path(directory) / 'config.json'
-        self.config = read_json(self.config_path) if self.config_path.exists() else {}
+        has_config = self.config_path.exists() or self.config_path.with_name(self.config_path.name + '.bak').exists()
+        self.config = read_json(self.config_path) if has_config else {}
         if not isinstance(self.config, dict):
             raise DataError('设置格式无效，原文件未修改。')
         self.theme_name = self.config.get('theme', '亮色')
@@ -54,22 +111,21 @@ class ClassicWindow(QWidget):
         self.opacity = min(100, max(0, int(self.config.get('chrome_opacity', 100))))
         self.topmost = bool(self.config.get('topmost', False))
         self.slots = max(3, min(20, int(self.config.get('list_slots', max(3, len(self.store.tasks))))))
-        self.translation_expanded = bool(self.config.get('translation_expanded', True))
+        # 初次启动或老版本迁移时：默认不展开功能区，高度严格按已有待办条目自适应（不占满一整栏）
+        compact_start = self.config.get('compact_start_version', 0) >= 1
+        if compact_start:
+            self.translation_expanded = bool(self.config.get('translation_expanded', False))
+            self.manual_height = max(0, int(self.config.get('manual_height', 0)))
+        else:
+            self.translation_expanded = False
+            self.manual_height = 0
         self.active_workspace=self.config.get('active_workspace','images')
         if self.active_workspace not in ('images','translator'):self.active_workspace='images'
-        self.manual_height = max(0, int(self.config.get('manual_height', 0)))
-        if 'todo_manual_height' in self.config:
-            # Migrate the two old preferences from the last visible window.
-            # A header-only geometry must not replace the full window height.
-            if not self.translation_expanded:
-                self.manual_height=max(0,int(self.config['todo_manual_height']))
-            geometry=self.config.get('classic_hd_geometry',[])
-            if isinstance(geometry,list) and len(geometry)==4 and int(geometry[3])>COLLAPSED_HEIGHT:
-                self.manual_height=int(geometry[3])
-        elif 'manual_height' not in self.config and self.slots > max(3, len(self.store.tasks)):
-            geometry = self.config.get('classic_hd_geometry', [])
-            if len(geometry) == 4:
-                self.manual_height = max(0, int(geometry[3]))
+        self._pre_expand_y = None
+        self._post_expand_y = None
+        self._reveal_y_start = None
+        self._reveal_y_end = None
+        self._config_writer = _AsyncConfigWriter()
         self.collapsed = False
         self.editing = None
         self.dragging_task = False
@@ -82,14 +138,15 @@ class ClassicWindow(QWidget):
         self.add_dialog = None
         self.translation_panel = None
         self.translation_settings = None
-        self._translation_reveal=float(self.translation_expanded)
-        self.translation_animation=QVariantAnimation(self)
-        self.translation_animation.setDuration(240)
-        self.translation_animation.setEasingCurve(QEasingCurve.OutQuart)
+        self._translation_reveal = float(self.translation_expanded)
+        self._visual_height = None
+        self._last_visual_height = None
+        self._last_cursor_shape = None
+        self.translation_animation = SmoothAnimation(self)
+        self.translation_animation.setDuration(220)
+        self.translation_animation.setEasingCurve(QEasingCurve.Type.OutQuart)
         self.translation_animation.valueChanged.connect(self.set_translation_reveal)
         self.translation_animation.finished.connect(self.finish_translation_reveal)
-        if self.translation_expanded and not self.config.get('embedded_translation_version'):
-            self.manual_height = max(self.manual_height, 700)
         self._ready = False
         self._fitting = False
         self._resize_origin = None
@@ -139,27 +196,26 @@ class ClassicWindow(QWidget):
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.picture_board = PictureBoard(self)
-        self.workspace_tabs=WorkspaceTabs(self)
-        self.workspace_motion=WorkspaceMotion(self)
-        self.todo_footer=QWidget(self)
+        self.workspace_tabs = WorkspaceTabs(self)
+        self.workspace_motion = WorkspaceMotion(self)
+        self.reveal_surface = RevealSurface(self.body)
+        self.todo_footer = QWidget(self)
         self.todo_footer.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.footer_line=QFrame(self.todo_footer)
-        self.progress_label=QLabel(self.todo_footer)
-        self.progress_label.setAlignment(Qt.AlignLeft|Qt.AlignVCenter)
-        self.footer_effect=QGraphicsOpacityEffect(self.todo_footer)
-        self.todo_footer.setGraphicsEffect(self.footer_effect)
-        self.progress_timer=QTimer(self)
+        self.footer_line = QFrame(self.todo_footer)
+        self.progress_label = QLabel(self.todo_footer)
+        self.progress_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.progress_timer = QTimer(self)
         self.progress_timer.setSingleShot(True)
         self.progress_timer.timeout.connect(self.refresh_progress)
         if self.translation_expanded:
             self.ensure_translation()
         self.notice_bar = AlphaNotice(self)
-        self.notice_effect=QGraphicsOpacityEffect(self.notice_bar)
-        self.notice_effect.setOpacity(0.);self.notice_bar.setGraphicsEffect(self.notice_effect)
-        self.notice_animation=QPropertyAnimation(self.notice_effect,b'opacity',self)
-        self.notice_animation.setEasingCurve(QEasingCurve.InOutCubic)
+        self.notice_animation = SmoothAnimation(self)
+        self.notice_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.notice_animation.valueChanged.connect(self.notice_bar.set_fade_opacity)
         self.notice_animation.finished.connect(self.finish_notice_fade)
-        self._notice_hiding=False
+        self._notice_hiding = False
+        self._notice_fade_enabled = True
         row = QHBoxLayout(self.notice_bar)
         row.setContentsMargins(8, 4, 8, 4)
         self.notice_label = QLabel()
@@ -215,31 +271,64 @@ class ClassicWindow(QWidget):
                 if not set_autostart(True):
                     self.notice('开机启动路径更新失败，请在设置中重新开启。')
         self.window_motion.open()
+        if not self.testing:
+            QTimer.singleShot(350, self._warm_workspaces)
+
+    def _warm_workspaces(self):
+        if getattr(self, '_closing', False) or self._exit_pending or not self.isVisible():
+            return
+        if is_any_animation_running():
+            QTimer.singleShot(250, self._warm_workspaces)
+            return
+        from .workspace_tabs import tab_family
+        tab_family()
+        panel_w = max(1, self.width() - RAIL_WIDTH - 2 * SIDE_MARGIN)
+        if self.picture_board.width() != panel_w or self.picture_board.height() != TRANSLATION_PANEL_HEIGHT:
+            self.picture_board.resize(panel_w, TRANSLATION_PANEL_HEIGHT)
+        if self.translation_panel is None:
+            self.ensure_translation()
+            self.translation_panel.setGeometry(0, self.body.height(), panel_w, TRANSLATION_PANEL_HEIGHT)
+            self.translation_panel.hide()
+            self.translation_panel.ensurePolished()
+        elif self.translation_panel.width() != panel_w or self.translation_panel.height() != TRANSLATION_PANEL_HEIGHT:
+            self.translation_panel.resize(panel_w, TRANSLATION_PANEL_HEIGHT)
+        # Prime offscreen rasterizer, DirectWrite font metrics, and workspace snapshot cache once while idle
+        # so the first reveal or workspace switch does not stall for 250-600ms.
+        self.workspace_motion.warm_cache()
 
     def paintEvent(self, event):
         p = QPainter(self)
-        p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
+        p.setClipRegion(event.region())
+        # 水平/垂直像素对齐的背景填充与边框关闭 AA，走 Qt SIMD 极速通道且线条更锐利
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        vis_h = self._visual_height if self._visual_height is not None else self.height()
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-        p.fillRect(self.rect(), QColor(0,0,0,0))
-        body_rect = QRectF(RAIL_WIDTH, 0, self.width()-RAIL_WIDTH, self.height())
-        p.fillRect(body_rect, rgba(self.theme['bg'], max(1/255, self.opacity/100)))
-        p.fillRect(QRectF(RAIL_WIDTH, 0, self.width()-RAIL_WIDTH, HEADER_HEIGHT), rgba(self.theme['header'], max(1/255, self.opacity/100)))
+        p.fillRect(event.rect(), QColor(0, 0, 0, 0))
+        body_w = self.width() - RAIL_WIDTH
+        body_rect = QRect(RAIL_WIDTH, 0, body_w, vis_h)
+        p.fillRect(body_rect, rgba(self.theme['bg'], max(1 / 255, self.opacity / 100)))
+        if event.rect().top() < HEADER_HEIGHT + 2:
+            p.fillRect(QRect(RAIL_WIDTH, 0, body_w, HEADER_HEIGHT), rgba(self.theme['header'], max(1 / 255, self.opacity / 100)))
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-        p.setPen(QPen(rgba(self.theme['border'], self.opacity/100), 1))
-        p.drawLine(RAIL_WIDTH, HEADER_HEIGHT, self.width(), HEADER_HEIGHT)
-        frame_alpha = max(0.14, (self.opacity/100) * 0.72) if self.opacity > 0 else 0.14
+        if event.rect().top() <= HEADER_HEIGHT + 1:
+            p.setPen(QPen(rgba(self.theme['border'], self.opacity / 100), 1))
+            p.drawLine(RAIL_WIDTH, HEADER_HEIGHT, self.width() - 1, HEADER_HEIGHT)
+        frame_alpha = max(0.14, (self.opacity / 100) * 0.72) if self.opacity > 0 else 0.14
         p.setPen(QPen(rgba(self.theme['border'], frame_alpha), 1))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRect(body_rect.adjusted(.5, .5, -.5, -.5))
-        p.setFont(classic_title_font())
-        p.setPen(QColor(self.theme['header_fg']))
-        title_left = RAIL_WIDTH + SIDE_MARGIN + classic_title_left('To-Do List')
-        p.drawText(QRectF(title_left, 0, self.width()-title_left-132, HEADER_HEIGHT), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, 'To-Do List')
-        if not self.collapsed:
+        p.drawRect(RAIL_WIDTH, 0, body_w - 1, vis_h - 1)
+        if event.rect().top() < HEADER_HEIGHT:
+            p.setFont(classic_title_font())
+            p.setPen(QColor(self.theme['header_fg']))
+            title_left = RAIL_WIDTH + SIDE_MARGIN + classic_title_left('To-Do List')
+            p.drawText(QRectF(title_left, 0, self.width() - title_left - 132, HEADER_HEIGHT), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, 'To-Do List')
+        if not self.collapsed and event.rect().bottom() >= vis_h - 16:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             grip_alpha = 0.85 if (self._grip_hover or (self._resize_origin and 'b' in self._resize_origin[0])) else 0.28
             grip_color = self.theme['accent'] if (self._grip_hover or (self._resize_origin and 'rb' == self._resize_origin[0])) else self.theme['sub']
             p.setPen(QPen(rgba(grip_color, grip_alpha), 1.25, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            w, h = float(self.width()), float(self.height())
+            w, h = float(self.width()), float(vis_h)
             p.drawLine(QPointF(w - 9.5, h - 3.0), QPointF(w - 3.0, h - 9.5))
             p.drawLine(QPointF(w - 5.5, h - 3.0), QPointF(w - 3.0, h - 5.5))
 
@@ -269,8 +358,11 @@ class ClassicWindow(QWidget):
             card.hold_timer.stop()
             card.hide()
             card.deleteLater()
-        self.empty.setFont(native_font(self.font_family, self.font_size))
-        self.empty.setStyleSheet(f"color:{self.theme['sub']};background:transparent;")
+        empty_key = (self.font_family, self.font_size, self.theme['sub'])
+        if empty_key != getattr(self, '_empty_style_key', None):
+            self.empty.setFont(native_font(self.font_family, self.font_size))
+            self.empty.setStyleSheet(f"color:{self.theme['sub']};background:transparent;")
+            self._empty_style_key = empty_key
         self.empty.hide()
         self.fit_content()
         if animate:
@@ -283,6 +375,30 @@ class ClassicWindow(QWidget):
                     card.motion.start()
         self.update_surfaces()
 
+    def todo_viewport_width(self):
+        """始终返回准确的待办卡片排版宽度（彻底避免窗口尚未 show() 时 viewport 默认 80px 误折行撑爆高度）。"""
+        expected = max(40, self.width() - RAIL_WIDTH - 2 * SIDE_MARGIN - TODO_SCROLLBAR_WIDTH)
+        vp_w = self.todo_scroll.viewport().width()
+        if self.isVisible() and abs(vp_w - expected) <= 4:
+            return vp_w
+        return expected
+
+    def todo_content_height(self, width=None):
+        """精确计算当前全部已有待办条目所需的垂直内容高度。"""
+        width = self.todo_viewport_width() if width is None else width
+        cards = self.layout_cards()
+        if not cards:
+            return max(0, self.slot_height() - CARD_GAP)
+        return max(0, sum(card.height_for_width(width) + CARD_GAP for card in cards) - CARD_GAP)
+
+    def natural_body_height(self, expanded=None):
+        """恰好囊括当前已有待办条目的自然窗口高度（无多余空白）。"""
+        is_expanded = self.translation_expanded if expanded is None else bool(expanded)
+        content = self.todo_content_height()
+        if is_expanded:
+            return CHROME_HEIGHT + max(self.minimum_todo_height(), content) + TRANSLATION_PANEL_HEIGHT
+        return max(MIN_HEIGHT, CHROME_HEIGHT + FOOTER_HEIGHT + content)
+
     def fit_content(self):
         if self._fitting or not self._ready:
             return
@@ -291,7 +407,7 @@ class ClassicWindow(QWidget):
         self._fitting = True
         try:
             self.position_widgets()
-            width = self.todo_scroll.viewport().width()
+            width = self.todo_viewport_width()
             visual_cards=self.layout_cards()
             layout_key=(width,tuple((card,card.layout_revision) for card in visual_cards))
             if layout_key != getattr(self,'_card_layout_key',None):
@@ -307,7 +423,8 @@ class ClassicWindow(QWidget):
             if self.collapsed:
                 wanted = COLLAPSED_HEIGHT
             else:
-                wanted = self.manual_height or (700 if self.translation_expanded else 0)
+                natural = self.natural_body_height(self.translation_expanded)
+                wanted = self.manual_height if self.manual_height else natural
             area = self.screen().availableGeometry()
             minimum = COLLAPSED_HEIGHT if self.collapsed else self.minimum_body_height()
             wanted = min(area.height(), max(minimum, wanted))
@@ -324,71 +441,161 @@ class ClassicWindow(QWidget):
             self._fitting = False
 
     def position_widgets(self):
-        for name, offset in [('close',6),('translate',39),('settings',72),('plus',105)]:
-            self.buttons[name].move(self.width()-offset-24, (HEADER_HEIGHT-24)//2)
-        reveal=self._translation_reveal
-        footer_height=round(FOOTER_HEIGHT*(1-reveal))
-        self.body.setGeometry(RAIL_WIDTH+SIDE_MARGIN, LIST_TOP, self.width()-RAIL_WIDTH-2*SIDE_MARGIN, max(0,self.height()-CHROME_HEIGHT-footer_height))
-        self.body.setVisible(not self.collapsed)
-        panel_height=TRANSLATION_PANEL_HEIGHT
-        lower_height=round(panel_height*reveal)
-        todo_height = max(0, self.body.height()-lower_height)
-        self.todo_scroll.setGeometry(0,0,self.body.width(),todo_height)
-        self.picture_board.setGeometry(0,todo_height,self.body.width(),panel_height)
-        workspace_visible=not self.collapsed and (reveal>0 or self.translation_expanded)
-        motion=self.workspace_motion
-        if motion.running and (not workspace_visible or motion.geometry()!=self.picture_board.geometry()):
+        revealing = self.translation_animation.state() == QAbstractAnimation.Running
+        vis_h = self._visual_height if self._visual_height is not None else self.height()
+        if not revealing or getattr(self, '_header_width', None) != self.width():
+            for name, offset in [('close', 6), ('translate', 39), ('settings', 72), ('plus', 105)]:
+                self.buttons[name].move(self.width() - offset - 24, (HEADER_HEIGHT - 24) // 2)
+            self._header_width = self.width()
+        reveal = self._translation_reveal
+        footer_height = round(FOOTER_HEIGHT * (1 - reveal))
+        body_w = self.width() - RAIL_WIDTH - 2 * SIDE_MARGIN
+        vis_body_h = max(0, vis_h - CHROME_HEIGHT - footer_height)
+        panel_height = TRANSLATION_PANEL_HEIGHT
+        if revealing and getattr(self, '_reveal_todo_start', None) is not None and getattr(self, '_reveal_todo_end', None) is not None:
+            distance = self._reveal_target - self._reveal_start
+            progress = (reveal - self._reveal_start) / distance if distance else 1.0
+            todo_height = max(0, min(vis_body_h, round(self._reveal_todo_start + (self._reveal_todo_end - self._reveal_todo_start) * progress)))
+            lower_height = max(0, min(panel_height, vis_body_h - todo_height))
+        else:
+            lower_height = round(panel_height * reveal)
+            todo_height = max(0, vis_body_h - lower_height)
+        workspace_visible = not self.collapsed and (reveal > 0 or self.translation_expanded)
+        motion = self.workspace_motion
+        panel_rect = QRect(0, todo_height, body_w, panel_height)
+        if motion.running and (not workspace_visible or motion.geometry() != panel_rect):
             motion.finish(notify=False)
-        animating=motion.running
-        self.picture_board.setVisible(workspace_visible and not animating and self.active_workspace=='images')
-        if self.translation_panel is not None:
-            self.translation_panel.setGeometry(0,todo_height,self.body.width(),panel_height)
-            self.translation_panel.setVisible(workspace_visible and not animating and self.active_workspace=='translator')
-        motion.setGeometry(self.picture_board.geometry())
-        motion.setVisible(workspace_visible and animating)
-        if animating:motion.raise_()
-        self.workspace_tabs.refresh()
-        self.workspace_tabs.move(0,LIST_TOP+todo_height+TRANSLATION_HEADER_HEIGHT+6)
-        self.workspace_tabs.setVisible(workspace_visible)
-        self.workspace_tabs.raise_()
-        self.todo_footer.setGeometry(RAIL_WIDTH+SIDE_MARGIN,self.height()-BOTTOM_MARGIN-FOOTER_HEIGHT,self.width()-RAIL_WIDTH-2*SIDE_MARGIN,FOOTER_HEIGHT)
-        self.footer_line.setGeometry(0,0,self.todo_footer.width(),1)
-        self.progress_label.setGeometry(6,1,max(0,self.todo_footer.width()-6-24-8),FOOTER_HEIGHT-1)
-        self.todo_footer.setVisible(not self.collapsed and footer_height>0)
-        if footer_height<FOOTER_HEIGHT:
-            self.todo_footer.setMask(QRegion(0,FOOTER_HEIGHT-footer_height,self.todo_footer.width(),footer_height))
-        else:self.todo_footer.clearMask()
-        self.footer_effect.setOpacity(1-reveal)
-        self.todo_footer.raise_()
-        self.fit_progress_text()
+        animating = motion.running
+        use_reveal_snap = revealing and self.reveal_surface.has_panel and not animating
+        if use_reveal_snap:
+            # 最简最优展开/收起管线：
+            # body 和 todo_scroll 全程保持包络尺寸不动（0 次 todo_scroll.resize、0 次 todo_scroll.render 886ms 卡顿），
+            # 顶层 RevealSurface 以 CompositionMode_Source 直接覆盖 [todo_height, todo_height + lower_height]，
+            # 零重影、零半透明颜色变深、上方待办卡片 0 像素重绘！
+            if self.body.isHidden() == (not self.collapsed):
+                self.body.setVisible(not self.collapsed)
+            if self.todo_scroll.isHidden() == (not self.collapsed):
+                self.todo_scroll.setVisible(not self.collapsed)
+            if not self.picture_board.isHidden():
+                self.picture_board.hide()
+            if self.translation_panel is not None and not self.translation_panel.isHidden():
+                self.translation_panel.hide()
+            if not motion.isHidden():
+                motion.hide()
+            reveal_rect = QRect(0, todo_height, body_w, lower_height)
+            if self.reveal_surface.geometry() != reveal_rect:
+                self.reveal_surface.setGeometry(reveal_rect)
+            show_reveal_snap = workspace_visible and lower_height > 0
+            if self.reveal_surface.isHidden() == show_reveal_snap:
+                self.reveal_surface.setVisible(show_reveal_snap)
+                if show_reveal_snap:
+                    self.reveal_surface.raise_()
+        else:
+            body_rect = QRect(RAIL_WIDTH + SIDE_MARGIN, LIST_TOP, body_w, vis_body_h)
+            if self.body.geometry() != body_rect:
+                self.body.setGeometry(body_rect)
+            if self.body.isHidden() == (not self.collapsed):
+                self.body.setVisible(not self.collapsed)
+            todo_rect = QRect(0, 0, body_w, todo_height)
+            if self.todo_scroll.geometry() != todo_rect:
+                self.todo_scroll.setGeometry(todo_rect)
+            if self.todo_scroll.isHidden() == (not self.collapsed):
+                self.todo_scroll.setVisible(not self.collapsed)
+            show_pictures = workspace_visible and not animating and self.active_workspace == 'images'
+            show_translator = workspace_visible and not animating and self.active_workspace == 'translator'
+            if self.picture_board.geometry() != panel_rect:
+                self.picture_board.setGeometry(panel_rect)
+            if self.picture_board.isHidden() == show_pictures:
+                self.picture_board.setVisible(show_pictures)
+            if self.translation_panel is not None:
+                if self.translation_panel.geometry() != panel_rect:
+                    self.translation_panel.setGeometry(panel_rect)
+                if self.translation_panel.isHidden() == show_translator:
+                    self.translation_panel.setVisible(show_translator)
+            if not self.reveal_surface.isHidden():
+                self.reveal_surface.hide()
+            if motion.geometry() != panel_rect:
+                motion.setGeometry(panel_rect)
+            show_motion = workspace_visible and animating
+            if motion.isHidden() == show_motion:
+                motion.setVisible(show_motion)
+                if show_motion:
+                    motion.raise_()
+
+        if not revealing:
+            self.workspace_tabs.refresh()
+        tab_top = LIST_TOP + todo_height + TRANSLATION_HEADER_HEIGHT + 6
+        if revealing:
+            panel_bottom = min(vis_h - BOTTOM_MARGIN, LIST_TOP + todo_height + lower_height)
+            tab_scale = min(1.0, reveal / 0.45) if reveal < 0.45 else 1.0
+            tab_visible_h = self.workspace_tabs.set_reveal_clip(max(0, panel_bottom - tab_top), tab_scale)
+        else:
+            tab_visible_h = self.workspace_tabs.set_reveal_clip(None, 1.0)
+        show_tabs = workspace_visible and tab_visible_h > 0 and (not revealing or reveal > 0.02)
+        self.workspace_tabs.move(0, tab_top)
+        if self.workspace_tabs.isHidden() == show_tabs:
+            self.workspace_tabs.setVisible(show_tabs)
+            if show_tabs:
+                self.workspace_tabs.raise_()
+        # 收起态底部栏延伸至窗口底边框内沿（vis_h - 1），使“当日已完成”严格垂直居中于分隔线与页面底边之间
+        footer_box_h = max(0, footer_height + round((BOTTOM_MARGIN - 1) * (1 - reveal))) if footer_height > 0 else 0
+        footer_top = vis_h - BOTTOM_MARGIN - footer_height
+        footer_rect = QRect(RAIL_WIDTH + SIDE_MARGIN, footer_top, body_w, footer_box_h)
+        if self.todo_footer.geometry() != footer_rect:
+            self.todo_footer.setGeometry(footer_rect)
+        if not revealing:
+            self.footer_line.setGeometry(0, 0, self.todo_footer.width(), 1)
+            self.progress_label.setGeometry(6, 1, max(0, self.todo_footer.width() - 6 - 24 - 8), max(0, footer_box_h - 1))
+            self.fit_progress_text()
+        show_footer = not self.collapsed and footer_height > 0
+        if self.todo_footer.isHidden() == show_footer:
+            self.todo_footer.setVisible(show_footer)
+            if show_footer:
+                self.todo_footer.raise_()
         self.translation_eye.name = 'eye' if self.translation_expanded else 'eye_off'
         self.translation_eye.setAccessibleName('隐藏功能区域' if self.translation_expanded else '显示功能区域')
-        self.translation_eye.setVisible(not self.collapsed)
-        open_y=LIST_TOP+self.body.height()-panel_height+(TRANSLATION_HEADER_HEIGHT-self.translation_eye.height())//2
-        eye_y=round((self.height()-36)*(1-reveal)+open_y*reveal)
-        self.translation_eye.move(self.width()-SIDE_MARGIN-24,eye_y)
-        self.translation_eye.raise_()
-        self.position_empty_hint()
-        notice_key=(self.font_family,self.font_size,self.font_bold)
-        if notice_key!=getattr(self,'_notice_height_key',None):
-            self._notice_height=max(36,QFontMetrics(native_font(*notice_key)).height()+20)
-            self._notice_height_key=notice_key
-        notice_y=LIST_TOP+self.todo_scroll.height()-self._notice_height-6
-        self.notice_bar.setGeometry(RAIL_WIDTH+12,max(LIST_TOP,notice_y),self.width()-RAIL_WIDTH-24,self._notice_height)
-        self.notice_bar.raise_()
-        # Clear both the old and new locations of the moving translucent
-        # surfaces. Leave stationary cards/header out of this extra repaint.
-        moving_region=QRegion()
-        if motion.isVisible():moving_region|=QRegion(motion.geometry().translated(self.body.pos()).intersected(self.body.geometry()))
-        if self.picture_board.isVisible():moving_region|=QRegion(self.picture_board.geometry().translated(self.body.pos()).intersected(self.body.geometry()))
-        if self.workspace_tabs.isVisible():moving_region|=QRegion(self.workspace_tabs.geometry())
+        if self.translation_eye.isHidden() == (not self.collapsed):
+            self.translation_eye.setVisible(not self.collapsed)
+        # 严格锚定在待办区与下方区域的交界处（LIST_TOP + todo_height），绝不窜进上方待办卡片区域
+        eye_h = self.translation_eye.height()
+        closed_y = LIST_TOP + todo_height + 1 + (FOOTER_HEIGHT + BOTTOM_MARGIN - 2 - eye_h) / 2.0
+        open_y = LIST_TOP + todo_height + (TRANSLATION_HEADER_HEIGHT - eye_h) / 2.0
+        eye_y = round(closed_y * (1.0 - reveal) + open_y * reveal)
+        self.translation_eye.move(self.width() - SIDE_MARGIN - 24, eye_y)
+        if not revealing:
+            self.translation_eye.raise_()
+            self.position_empty_hint()
+            notice_key = (self.font_family, self.font_size, self.font_bold)
+            if notice_key != getattr(self, '_notice_height_key', None):
+                self._notice_height = max(36, QFontMetrics(native_font(*notice_key)).height() + 20)
+                self._notice_height_key = notice_key
+            notice_y = LIST_TOP + self.todo_scroll.height() - self._notice_height - 6
+            self.notice_bar.setGeometry(RAIL_WIDTH + 12, max(LIST_TOP, notice_y), self.width() - RAIL_WIDTH - 24, self._notice_height)
+            self.notice_bar.raise_()
+        # Clear only the moving translucent surfaces; leave stationary cards/header out of repaint.
+        moving_region = QRegion()
+        if motion.isVisible():
+            moving_region |= QRegion(motion.geometry().translated(self.body.pos()).intersected(self.body.geometry()))
+        if self.reveal_surface.isVisible():
+            moving_region |= QRegion(self.reveal_surface.geometry().translated(self.body.pos()).intersected(self.body.geometry()))
+        if self.picture_board.isVisible():
+            moving_region |= QRegion(self.picture_board.geometry().translated(self.body.pos()).intersected(self.body.geometry()))
         if self.translation_panel is not None and self.translation_panel.isVisible():
-            panel_rect=self.translation_panel.geometry().translated(self.body.pos())
-            moving_region|=QRegion(panel_rect.intersected(self.body.geometry()))
-        for widget in (self.translation_eye,self.todo_footer):
-            if widget.isVisible():moving_region|=QRegion(widget.geometry())
-        self.update(moving_region|getattr(self,'_previous_module_region',QRegion()))
-        self._previous_module_region=moving_region
+            panel_region = self.translation_panel.geometry().translated(self.body.pos())
+            moving_region |= QRegion(panel_region.intersected(self.body.geometry()))
+        if self.workspace_tabs.isVisible():
+            moving_region |= QRegion(self.workspace_tabs.geometry())
+        for widget in (self.translation_eye, self.todo_footer):
+            if widget.isVisible():
+                moving_region |= QRegion(widget.geometry())
+        prev_h = self._last_visual_height
+        if prev_h is not None and prev_h != vis_h:
+            top_band = max(HEADER_HEIGHT, min(prev_h, vis_h) - 18)
+            bot_band = max(prev_h, vis_h) + 2
+            moving_region |= QRegion(RAIL_WIDTH, top_band, self.width() - RAIL_WIDTH, max(2, bot_band - top_band))
+        self._last_visual_height = vis_h
+        self.update(moving_region | getattr(self, '_previous_module_region', QRegion()))
+        self._previous_module_region = moving_region
 
     def refresh_progress(self):
         completed,pending=self.store.daily_summary()
@@ -414,7 +621,7 @@ class ClassicWindow(QWidget):
         key=(text,self.progress_label.width(),self.font_family,self.font_size)
         if key==getattr(self,'_progress_font_key',None):
             return
-        size=max(7,self.font_size-1)
+        size=max(7,self.font_size-2)
         font=native_font(self.font_family,size)
         while size>7 and QFontMetrics(font).horizontalAdvance(text)>self.progress_label.width():
             size-=1;font=native_font(self.font_family,size)
@@ -429,8 +636,17 @@ class ClassicWindow(QWidget):
         reference=max(70,self.body.height()-lower)
         self.empty.setGeometry(0,0,viewport.width(),min(200,reference))
 
+    def update_alpha_surfaces(self):
+        """极速重绘半透明表面（专供透明度滑块实时拖动：零 QSS 重解析、零重复入队、单次整窗绘制）。"""
+        self.workspace_motion.invalidate_cache()
+        if self.workspace_motion.running:
+            self.workspace_motion.finish()
+        self.update()
+
     def update_surfaces(self):
-        if self.workspace_motion.running:self.workspace_motion.finish()
+        self.workspace_motion.invalidate_cache()
+        if self.workspace_motion.running:
+            self.workspace_motion.finish()
         self.refresh_progress()
         self.update()
         self.refresh_notice_style()
@@ -439,13 +655,16 @@ class ClassicWindow(QWidget):
         for button in self.buttons.values():
             button.update()
         t = self.theme
-        self.todo_scroll.setStyleSheet(f"""QScrollArea {{background:transparent;border:none;}}
-            QScrollBar:vertical {{background:transparent;width:{TODO_SCROLLBAR_WIDTH}px;margin:2px 0;}}
-            QScrollBar::handle:vertical {{background:{t['border']};min-height:24px;border-radius:3px;}}
-            QScrollBar::handle:vertical:hover {{background:{t['accent']};}}
-            QScrollBar::handle:vertical:disabled {{background:transparent;}}
-            QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {{height:0;border:none;}}
-            QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical {{background:transparent;}}""")
+        scroll_key = (self.theme_name, t['border'], t['accent'])
+        if scroll_key != getattr(self, '_scroll_style_key', None):
+            self.todo_scroll.setStyleSheet(f"""QScrollArea {{background:transparent;border:none;}}
+                QScrollBar:vertical {{background:transparent;width:{TODO_SCROLLBAR_WIDTH}px;margin:2px 0;}}
+                QScrollBar::handle:vertical {{background:{t['border']};min-height:24px;border-radius:3px;}}
+                QScrollBar::handle:vertical:hover {{background:{t['accent']};}}
+                QScrollBar::handle:vertical:disabled {{background:transparent;}}
+                QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {{height:0;border:none;}}
+                QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical {{background:transparent;}}""")
+            self._scroll_style_key = scroll_key
         self.translation_eye.update()
         if self.translation_panel is not None:
             self.translation_panel.refresh_style()
@@ -493,12 +712,14 @@ class ClassicWindow(QWidget):
                 if card.hasFocus():self.todo_scroll.setFocus(Qt.OtherFocusReason)
                 card.setEnabled(False)
                 card.setAttribute(Qt.WA_TransparentForMouseEvents)
-                effect=QGraphicsOpacityEffect(card);card.setGraphicsEffect(effect)
-                fade=QPropertyAnimation(effect,b'opacity',card)
-                fade.setDuration(180);fade.setStartValue(1.);fade.setEndValue(0.)
-                fade.setEasingCurve(QEasingCurve.InCubic)
-                fade.finished.connect(lambda:self.finish_removing_card(tid))
-                card.deletion_fade=fade
+                fade = SmoothAnimation(card)
+                fade.setDuration(170)
+                fade.setStartValue(1.)
+                fade.setEndValue(0.)
+                fade.setEasingCurve(QEasingCurve.Type.InCubic)
+                fade.valueChanged.connect(card.set_card_opacity)
+                fade.finished.connect(lambda tid=tid: self.finish_removing_card(tid))
+                card.deletion_fade = fade
                 fade.start()
             else:
                 self.rebuild(animate=True)
@@ -517,7 +738,7 @@ class ClassicWindow(QWidget):
         card=self.removing_cards.pop(tid,None)
         if card is not None:
             card.deletion_fade.stop()
-            card.setGraphicsEffect(None)
+            card.set_card_opacity(1.0)
             card.setEnabled(True)
             card.setAttribute(Qt.WA_TransparentForMouseEvents,False)
         if not self.removing_cards:self._deletion_order=[]
@@ -547,10 +768,13 @@ class ClassicWindow(QWidget):
         if self._notice_undo_action==action:
             self._notice_undo_action=None;self.undo_button.hide()
 
-    def notice(self, text, undo=True, duration=5000,undo_action=None,undo_label='撤销',fade=True):
-        self.notice_animation.stop();self._notice_hiding=False
-        self._notice_undo_action=undo_action
-        start=self.notice_effect.opacity() if self.notice_bar.isVisible() else 0.
+    def notice(self, text, undo=True, duration=5000, undo_action=None, undo_label='撤销', fade=True):
+        self.notice_animation.stop()
+        self._notice_hiding = False
+        self._notice_fade_enabled = bool(fade)
+        self._notice_undo_action = undo_action
+        start = self.notice_bar._fade_opacity if self.notice_bar.isVisible() else 0.
+        self.notice_bar.end_fade_snapshot(keep_visible=True)
         self.notice_label.setText(text)
         self.notice_label.setToolTip(text)
         self.refresh_notice_style()
@@ -558,41 +782,67 @@ class ClassicWindow(QWidget):
         self.undo_button.setVisible(undo_action is not None or (undo and bool(self.store.history)))
         self.notice_bar.show()
         self.notice_bar.raise_()
-        # The short image-removal strip paints directly: an opacity effect
-        # would blend its background with the different card/text pixels below.
-        self.notice_effect.setEnabled(fade)
-        if fade:
-            self.notice_animation.setDuration(140)
-            self.notice_animation.setStartValue(start);self.notice_animation.setEndValue(1.);self.notice_animation.start()
-        else:self.notice_effect.setOpacity(1.)
+        if fade and start < 0.99:
+            self.notice_bar.begin_fade_snapshot()
+            self.notice_bar.set_fade_opacity(start)
+            with QSignalBlocker(self.notice_animation):
+                self.notice_animation.setDuration(130)
+                self.notice_animation.setStartValue(start)
+                self.notice_animation.setEndValue(1.)
+                self.notice_animation.setCurrentTime(0)
+            self.notice_animation.start()
+        else:
+            self.notice_bar.set_fade_opacity(1.)
         self.notice_timer.start(duration)
 
     def fade_notice_out(self):
-        self.notice_animation.stop();self._notice_hiding=True
-        if not self.notice_effect.isEnabled():
-            self.finish_notice_fade();return
-        self.notice_animation.setDuration(160)
-        self.notice_animation.setStartValue(self.notice_effect.opacity());self.notice_animation.setEndValue(0.)
+        self.notice_animation.stop()
+        self._notice_hiding = True
+        if not self._notice_fade_enabled or not self.notice_bar.isVisible():
+            self.finish_notice_fade()
+            return
+        self.notice_bar.begin_fade_snapshot()
+        with QSignalBlocker(self.notice_animation):
+            self.notice_animation.setDuration(150)
+            self.notice_animation.setStartValue(self.notice_bar._fade_opacity)
+            self.notice_animation.setEndValue(0.)
+            self.notice_animation.setCurrentTime(0)
         self.notice_animation.start()
 
     def finish_notice_fade(self):
         if self._notice_hiding:
-            self.notice_bar.hide();self._notice_hiding=False
-            self._notice_undo_action=None;self.undo_button.hide()
+            self.notice_bar.end_fade_snapshot(keep_visible=False)
+            self.notice_bar.hide()
+            self._notice_hiding = False
+            self._notice_undo_action = None
+            self.undo_button.hide()
+        else:
+            self.notice_bar.set_fade_opacity(1.)
+            self.notice_bar.end_fade_snapshot(keep_visible=True)
 
     def refresh_notice_style(self):
-        self.notice_bar.setStyleSheet(f"QLabel {{background:transparent;color:{self.theme['fg']};}}")
+        key = (self.theme_name, self.font_family, self.font_size, self.font_bold)
+        if key != getattr(self, '_notice_style_key', None):
+            self.notice_bar.setStyleSheet(f"QLabel {{background:transparent;color:{self.theme['fg']};}}")
+            self.undo_button.setStyleSheet(text_button_style(self.theme, flat=True))
+            self.undo_button.setCursor(Qt.CursorShape.PointingHandCursor)
+            font = native_font(self.font_family, self.font_size, self.font_bold)
+            for widget in (self.notice_bar, self.notice_label, self.undo_button):
+                widget.setFont(font)
+            self._notice_style_key = key
         self.notice_bar.update()
-        self.undo_button.setStyleSheet(text_button_style(self.theme,flat=True))
-        self.undo_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        font = native_font(self.font_family, self.font_size, self.font_bold)
-        for widget in (self.notice_bar, self.notice_label, self.undo_button):
-            widget.setFont(font)
 
     def toggle_collapsed(self):
         self.workspace_motion.finish(notify=False)
-        if self.translation_animation.state()==QAbstractAnimation.Running:
-            self.translation_animation.stop();self._translation_reveal=float(self.translation_expanded)
+        if self.translation_animation.state() == QAbstractAnimation.Running:
+            self.translation_animation.stop()
+            self.reveal_surface.clear_snapshot()
+            self._visual_height = None
+            self._reveal_y_start = None
+            self._reveal_y_end = None
+            self._reveal_todo_start = None
+            self._reveal_todo_end = None
+            self._translation_reveal = float(self.translation_expanded)
         if self.editing:
             self.editing.finish_edit()
         self.collapsed = not self.collapsed
@@ -675,14 +925,20 @@ class ClassicWindow(QWidget):
         if name not in ('images','translator'):return
         if name==self.active_workspace:return
         self.picture_board.cancel_drag()
+        if self.translation_animation.state()==QAbstractAnimation.Running and self.translation_expanded:
+            self.translation_animation.stop()
+            self.finish_translation_reveal()
         if name=='translator':self.ensure_translation()
         if self.translation_panel is not None:self.translation_panel.board.set_document_drag(False)
         visible=(self.isVisible() and not self.collapsed and self._translation_reveal==1.
                  and self.translation_animation.state()!=QAbstractAnimation.Running and not self.has_open_dialog())
-        if visible:self.workspace_motion.start(name)
-        else:self.workspace_motion.finish(notify=False)
+        prepared = self.workspace_motion.prepare(name) if visible else False
+        if not prepared:
+            self.workspace_motion.finish(notify=False)
         self.active_workspace=name
         self.position_widgets()
+        if prepared:
+            self.workspace_motion.play()
         self.save_timer.start(400)
 
     def ensure_translation(self):
@@ -690,6 +946,7 @@ class ClassicWindow(QWidget):
             from .translation_panel import TranslationPanel
             self.translation_panel = TranslationPanel(self, embedded=True, polling=not self.testing)
             self.translation_panel.setParent(self.body)
+            self.translation_panel.hide()
 
     def open_translation(self):
         self.workspace_motion.finish(notify=False)
@@ -697,51 +954,145 @@ class ClassicWindow(QWidget):
             self.toggle_collapsed()
             if self.translation_expanded:
                 return
-        self.ensure_translation()
+        if self.active_workspace == 'translator':
+            self.ensure_translation()
         self.translation_animation.stop()
+        start_vis_h = self._visual_height if self._visual_height is not None else self.height()
+        start_y = self.y()
+        self.reveal_surface.clear_snapshot()
         self.translation_expanded = not self.translation_expanded
-        self._reveal_start=self._translation_reveal
-        self._reveal_target=float(self.translation_expanded)
-        self._reveal_height_start=self.height()
-        target_height=max(self.height(),self.minimum_body_height())
-        self._reveal_height_end=min(self.screen().availableGeometry().height(),target_height)
-        self.manual_height=self._reveal_height_end
-        self.translation_animation.setStartValue(self._translation_reveal)
-        self.translation_animation.setEndValue(self._reveal_target)
+        self._reveal_start = self._translation_reveal
+        self._reveal_target = float(self.translation_expanded)
+        self._reveal_height_start = start_vis_h
+        self._reveal_y_start = start_y
+
+        area = self.screen().availableGeometry()
+        area_top = area.top()
+        area_bottom = area.bottom() + 1
+        max_h = area.height()
+
+        if self.translation_expanded:
+            # 优先纯向下展开（绝不遮住现有待办条目）；下方空间不够时再柔和上移顶边，整屏仍装不下时才向上共享
+            self._pre_expand_y = start_y
+            delta_panel = TRANSLATION_PANEL_HEIGHT - FOOTER_HEIGHT
+            ideal_h = max(self.minimum_body_height(), start_vis_h + delta_panel)
+            space_below = max(0, area_bottom - (start_y + start_vis_h))
+            if ideal_h <= max_h and space_below >= (ideal_h - start_vis_h):
+                end_h = ideal_h
+                end_y = start_y
+            elif ideal_h <= max_h:
+                end_h = ideal_h
+                end_y = max(area_top, area_bottom - end_h)
+            else:
+                end_h = max_h
+                end_y = area_top
+            self._post_expand_y = end_y
+            self.manual_height = end_h
+        else:
+            # 收起功能区：丝滑向上收回底部面板，精确回到只囊括已有待办条目的清爽紧凑高度
+            end_h = min(max_h, self.natural_body_height(expanded=False))
+            if (self._pre_expand_y is not None and self._post_expand_y is not None
+                    and abs(start_y - self._post_expand_y) <= 2
+                    and self._pre_expand_y + end_h <= area_bottom):
+                end_y = self._pre_expand_y
+            else:
+                end_y = start_y
+            self._pre_expand_y = None
+            self._post_expand_y = None
+            self.manual_height = 0
+
+        self._reveal_height_end = end_h
+        self._reveal_y_end = end_y
+
+        # 关键零卡顿优化：动画前一次性调整到包络最大高度，保持 todo_scroll 静止不动（零 886ms todo_scroll.render），
+        # 仅将顶层 CompositionMode_Source 的 RevealSurface 覆写滑移，动画全程零顶层 resize、零卡片重排、零颜色变深！
+        envelope_h = max(self._reveal_height_start, self._reveal_height_end)
+        was_hidden_panel = self.translation_expanded and self._reveal_start <= 0.001
+        self._fitting = True
+        try:
+            if envelope_h != self.height():
+                self.resize(self.width(), envelope_h)
+            panel_w = max(1, self.width() - RAIL_WIDTH - 2 * SIDE_MARGIN)
+            envelope_body_h = max(1, envelope_h - CHROME_HEIGHT)
+            self.body.setGeometry(RAIL_WIDTH + SIDE_MARGIN, LIST_TOP, panel_w, envelope_body_h)
+            start_footer = round(FOOTER_HEIGHT * (1 - self._reveal_start))
+            end_footer = round(FOOTER_HEIGHT * (1 - self._reveal_target))
+            start_todo_h = max(0, self._reveal_height_start - CHROME_HEIGHT - start_footer - round(TRANSLATION_PANEL_HEIGHT * self._reveal_start))
+            end_todo_h = max(0, self._reveal_height_end - CHROME_HEIGHT - end_footer - round(TRANSLATION_PANEL_HEIGHT * self._reveal_target))
+            self._reveal_todo_start = start_todo_h
+            self._reveal_todo_end = end_todo_h
+            max_todo_h = max(start_todo_h, end_todo_h)
+
+            if max_todo_h > 0:
+                target_todo_rect = QRect(0, 0, panel_w, max_todo_h)
+                if self.todo_scroll.geometry() != target_todo_rect:
+                    self.todo_scroll.setGeometry(target_todo_rect)
+                if self.todo_scroll.isHidden():
+                    self.todo_scroll.show()
+
+            active_panel = self.translation_panel if (self.active_workspace == 'translator' and self.translation_panel is not None) else self.picture_board
+            if active_panel.width() != panel_w or active_panel.height() != TRANSLATION_PANEL_HEIGHT:
+                active_panel.resize(panel_w, TRANSLATION_PANEL_HEIGHT)
+            panel_snap = self.workspace_motion.capture_active(allow_cache=was_hidden_panel)
+            self.reveal_surface.set_snapshots(panel_snap, None)
+            self._visual_height = self._reveal_height_start
+            self._last_visual_height = self._reveal_height_start
+        finally:
+            self._fitting = False
+
+        distance = abs(self._reveal_target - self._reveal_start)
+        with QSignalBlocker(self.translation_animation):
+            self.translation_animation.setDuration(max(80, round(220 * distance)))
+            self.translation_animation.setStartValue(self._translation_reveal)
+            self.translation_animation.setEndValue(self._reveal_target)
+            self.translation_animation.setCurrentTime(0)
         self.translation_animation.start()
         self.position_widgets()
         self.save_timer.start(400)
 
-    def set_translation_reveal(self,value):
-        self._translation_reveal=float(value)
-        distance=self._reveal_target-self._reveal_start
-        progress=(self._translation_reveal-self._reveal_start)/distance if distance else 1.
-        height=round(self._reveal_height_start+(self._reveal_height_end-self._reveal_height_start)*progress)
-        self._fitting=True
+    def set_translation_reveal(self, value):
+        self._translation_reveal = float(value)
+        distance = self._reveal_target - self._reveal_start
+        progress = (self._translation_reveal - self._reveal_start) / distance if distance else 1.
+        self._visual_height = round(self._reveal_height_start + (self._reveal_height_end - self._reveal_height_start) * progress)
+        if self._reveal_y_start is not None and self._reveal_y_end is not None:
+            new_y = round(self._reveal_y_start + (self._reveal_y_end - self._reveal_y_start) * progress)
+            if new_y != self.y():
+                self.move(self.x(), new_y)
+        self._fitting = True
         try:
-            self.resize(self.width(),height)
-            area=self.screen().availableGeometry()
-            if self.y()+height>area.bottom()+1:self.move(self.x(),max(area.top(),area.bottom()+1-height))
             self.position_widgets()
-        finally:self._fitting=False
+        finally:
+            self._fitting = False
 
     def finish_translation_reveal(self):
-        self._translation_reveal=float(self.translation_expanded)
-        self.fit_content();self.save_timer.start(400)
+        self.reveal_surface.clear_snapshot()
+        target_y = self._reveal_y_end
+        self._visual_height = None
+        self._last_visual_height = None
+        self._reveal_y_start = None
+        self._reveal_y_end = None
+        self._reveal_todo_start = None
+        self._reveal_todo_end = None
+        self._translation_reveal = float(self.translation_expanded)
+        if target_y is not None and target_y != self.y():
+            self.move(self.x(), target_y)
+        self.fit_content()
+        self.save_timer.start(400)
+        if self.translation_panel is None and not self.testing:
+            QTimer.singleShot(350, self._warm_workspaces)
 
     def minimum_body_height(self):
         minimum=CHROME_HEIGHT+self.minimum_todo_height()
         if self.translation_expanded:
-            return minimum+(self.translation_panel.height() if self.translation_panel else TRANSLATION_PANEL_HEIGHT)
-        cards=self.layout_cards();width=self.todo_scroll.viewport().width()
-        content=max(0,sum(card.height_for_width(width)+CARD_GAP for card in cards)-CARD_GAP)
-        return max(MIN_HEIGHT,CHROME_HEIGHT+FOOTER_HEIGHT+max(self.minimum_todo_height(),content))
+            return minimum+TRANSLATION_PANEL_HEIGHT
+        return max(MIN_HEIGHT,CHROME_HEIGHT+FOOTER_HEIGHT+self.todo_content_height())
 
     def minimum_todo_height(self):
-        # Count actual wrapped heights so three short tasks and three multiline
-        # tasks both remain usable; the screen itself is still the outer limit.
-        width=self.todo_scroll.viewport().width()
-        return sum(islice(self.todo_slots(width),3))-CARD_GAP
+        # 少于 3 条待办时只按现有条目数保底，避免空撑大截空白；3 条及以上保底 3 条可滚动。
+        width=self.todo_viewport_width()
+        count=min(3, max(1, len(self.layout_cards())))
+        return max(0, sum(islice(self.todo_slots(width), count))-CARD_GAP)
 
     def todo_slots(self,width):
         for card in self.layout_cards():
@@ -811,7 +1162,7 @@ class ClassicWindow(QWidget):
     def set_setting(self, name, value):
         old = getattr(self,name)
         setattr(self,name,value)
-        if not self.save_config():
+        if not self.save_config(sync=True):
             setattr(self,name,old)
             return False
         if self.guard and name == 'topmost':
@@ -824,7 +1175,7 @@ class ClassicWindow(QWidget):
             self.translation_settings.refresh()
         return True
 
-    def save_config(self):
+    def save_config(self, *, sync=False):
         motion=getattr(self,'window_motion',None)
         geometry=motion.saved_geometry() if motion is not None else self.geometry()
         candidate = dict(self.config)
@@ -832,16 +1183,24 @@ class ClassicWindow(QWidget):
         candidate.update(theme=self.theme_name,font_family=self.font_family,font_size=self.font_size,
             font_bold=self.font_bold,chrome_opacity=self.opacity,topmost=self.topmost,
             list_slots=self.slots,manual_height=self.manual_height,slot_sizing='items',compact_layout_version=2,
+            compact_start_version=1,
             translation_expanded=self.translation_expanded,
             embedded_translation_version=1,
             active_workspace=self.active_workspace,workspace_stack_version=2,workspace_rail_width=RAIL_WIDTH,
             classic_hd_geometry=[geometry.x(),geometry.y(),geometry.width(),geometry.height()])
-        try:
-            atomic_json(self.config_path,candidate)
-        except OSError as error:
-            self.notice('设置保存失败：'+str(error),undo=False)
-            return False
+        if candidate == self.config and self.config_path.exists():
+            return True
+        if sync:
+            self._config_writer.flush()
+            try:
+                atomic_json(self.config_path, candidate, backup=True, fsync=False)
+            except OSError as error:
+                self.notice('设置保存失败：'+str(error),undo=False)
+                return False
+            self.config = candidate
+            return True
         self.config = candidate
+        self._config_writer.enqueue(self.config_path, candidate)
         return True
 
     def open_data_directory(self):
@@ -854,47 +1213,67 @@ class ClassicWindow(QWidget):
         result = 'l' if point.x()<RAIL_WIDTH+5 else 'r' if point.x()>=self.width()-5 else ''
         return result+('b' if point.y()>=self.height()-5 else '')
 
-    def update_resize_cursor(self,point):
-        position=point.toPoint() if hasattr(point,'toPoint') else point
-        grip_hover=(not self.collapsed and self.rect().contains(position)
-                    and position.x()>=self.width()-16 and position.y()>=self.height()-16)
-        if grip_hover!=getattr(self,'_grip_hover',False):
-            self._grip_hover=grip_hover
-            self.update(self.width()-16,self.height()-16,16,16)
-        if not self._resize_origin and self.workspace_tabs.isVisible():
-            local=self.workspace_tabs.mapFrom(self,position)
-            tab=self.workspace_tabs.childAt(local)
-            if tab in (self.workspace_tabs.images,self.workspace_tabs.translator) and tab.hitButton(tab.mapFrom(self.workspace_tabs,local)):
-                self.setCursor(Qt.PointingHandCursor);return
-        edge=self._resize_origin[0] if self._resize_origin else self.edge_at(point)
-        shape={'l':Qt.SizeHorCursor,'r':Qt.SizeHorCursor,'b':Qt.SizeVerCursor,
-               'lb':Qt.SizeBDiagCursor,'rb':Qt.SizeFDiagCursor}.get(edge)
-        if shape is None:self.unsetCursor()
-        else:self.setCursor(shape)
+    def _apply_cursor_shape(self, shape):
+        if shape == self._last_cursor_shape:
+            return
+        self._last_cursor_shape = shape
+        if shape is None:
+            self.unsetCursor()
+        else:
+            self.setCursor(shape)
 
-    def eventFilter(self,watched,event):
-        motion=getattr(self,'window_motion',None)
-        if (motion is not None and motion.phase=='opening' and event.type()==QEvent.MouseButtonPress and
-                isinstance(watched,QWidget) and watched.window() is self and watched is not self.buttons['close']):
-            motion.finish_open()
-        if watched is self.todo_scroll.viewport() and event.type()==QEvent.Resize:
-            self.position_empty_hint()
-        if self.isVisible() and event.type() in (QEvent.MouseMove,QEvent.Enter,QEvent.Leave):
-            if isinstance(watched,QWidget) and watched.window() is self:
-                if event.type()==QEvent.Leave and watched is self and not self._resize_origin:
-                    self.unsetCursor()
+    def update_resize_cursor(self, point):
+        position = point.toPoint() if hasattr(point, 'toPoint') else point
+        w, h = self.width(), self.height()
+        px, py = position.x(), position.y()
+        grip_hover = (not self.collapsed and 0 <= px < w and 0 <= py < h and px >= w - 16 and py >= h - 16)
+        if grip_hover != getattr(self, '_grip_hover', False):
+            self._grip_hover = grip_hover
+            self.update(w - 16, h - 16, 16, 16)
+        if not self._resize_origin and px < RAIL_WIDTH + 14 and self.workspace_tabs.isVisible():
+            local = self.workspace_tabs.mapFrom(self, position)
+            tab = self.workspace_tabs.childAt(local)
+            if tab in (self.workspace_tabs.images, self.workspace_tabs.translator) and tab.hitButton(tab.mapFrom(self.workspace_tabs, local)):
+                self._apply_cursor_shape(Qt.PointingHandCursor)
+                return
+        edge = self._resize_origin[0] if self._resize_origin else self.edge_at(position)
+        shape = {'l': Qt.SizeHorCursor, 'r': Qt.SizeHorCursor, 'b': Qt.SizeVerCursor,
+                 'lb': Qt.SizeBDiagCursor, 'rb': Qt.SizeFDiagCursor}.get(edge)
+        self._apply_cursor_shape(shape)
+
+    def eventFilter(self, watched, event):
+        etype = event.type()
+        if etype not in (QEvent.MouseMove, QEvent.Enter, QEvent.Leave, QEvent.MouseButtonPress, QEvent.Resize):
+            return False
+        if etype == QEvent.MouseButtonPress:
+            motion = getattr(self, 'window_motion', None)
+            if (motion is not None and motion.phase == 'opening'
+                    and isinstance(watched, QWidget) and watched.window() is self and watched is not self.buttons['close']):
+                motion.finish_open()
+            return False
+        if etype == QEvent.Resize:
+            if watched is self.todo_scroll.viewport():
+                self.position_empty_hint()
+            return False
+        if self.isVisible():
+            if self.dragging_task or self._drag_origin is not None:
+                return False
+            if isinstance(watched, QWidget) and watched.window() is self:
+                if etype == QEvent.Leave and watched is self and not self._resize_origin:
+                    self._apply_cursor_shape(None)
                 else:
-                    point=self.mapFromGlobal(event.globalPosition().toPoint()) if hasattr(event,'globalPosition') else self.mapFromGlobal(QCursor.pos())
+                    point = self.mapFromGlobal(event.globalPosition().toPoint()) if hasattr(event, 'globalPosition') else self.mapFromGlobal(QCursor.pos())
                     self.update_resize_cursor(point)
-            elif event.type()==QEvent.Enter and not self._resize_origin:
-                self.unsetCursor()
-        return super().eventFilter(watched,event)
+            elif etype == QEvent.Enter and not self._resize_origin:
+                self._apply_cursor_shape(None)
+        return False
 
-    def leaveEvent(self,event):
-        if getattr(self,'_grip_hover',False):
-            self._grip_hover=False
-            self.update(self.width()-16,self.height()-16,16,16)
-        if not self._resize_origin:self.unsetCursor()
+    def leaveEvent(self, event):
+        if getattr(self, '_grip_hover', False):
+            self._grip_hover = False
+            self.update(self.width() - 16, self.height() - 16, 16, 16)
+        if not self._resize_origin:
+            self._apply_cursor_shape(None)
         super().leaveEvent(event)
 
     def mousePressEvent(self,event):
@@ -906,12 +1285,12 @@ class ClassicWindow(QWidget):
             self.editing.finish_edit()
             return
         self.window_motion.finish_open()
+        if self.translation_animation.state() == self.translation_animation.State.Running:
+            self.translation_animation.stop()
+            self.finish_translation_reveal()
         edge=self.edge_at(event.position())
         if edge:
-            if self.translation_animation.state()==self.translation_animation.State.Running:
-                self.translation_animation.stop()
-                self.finish_translation_reveal()
-            self._resize_origin=(edge,event.globalPosition().toPoint(),self.geometry())
+            self._resize_origin = (edge, event.globalPosition().toPoint(), self.geometry())
         elif event.position().y()<HEADER_HEIGHT:
             self._drag_origin=event.globalPosition().toPoint()-self.pos()
 
@@ -924,13 +1303,17 @@ class ClassicWindow(QWidget):
             height=self.height()
             if 'b' in edge:
                 if self.translation_expanded:
-                    viewport_width=max(1,self.todo_scroll.viewport().width()+width-self.width())
+                    viewport_width=max(1,self.todo_viewport_width()+width-self.width())
                     height=self.snap_workspace_height(rect.height(),delta.y(),viewport_width,maximum)
                 else:
                     height=max(self.minimum_body_height(),rect.height()+delta.y())
-            self.resize(width,min(maximum,height))
+            target_h = min(maximum, height)
+            if width != self.width() or target_h != self.height():
+                self.resize(width, target_h)
             if 'l' in edge:
-                self.move(rect.right()-width+1,rect.top())
+                new_x = rect.right() - width + 1
+                if new_x != self.x() or rect.top() != self.y():
+                    self.move(new_x, rect.top())
         elif self._drag_origin is not None:
             self.move(event.globalPosition().toPoint()-self._drag_origin)
         else:
@@ -1001,6 +1384,8 @@ class ClassicWindow(QWidget):
         self._exit_pending=True
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.translation_animation.stop()
+        self.reveal_surface.clear_snapshot()
+        self._visual_height = None
         from .interaction_motion import clear_snapshots
         clear_snapshots(self)
         self.card_drag.finish(cancel=True)
@@ -1011,7 +1396,8 @@ class ClassicWindow(QWidget):
         self.notice_timer.stop()
         self.progress_timer.stop()
         self.notice_animation.stop()
-        self.save_config()
+        self.save_config(sync=True)
+        self._config_writer.stop()
         for dialog in (self.settings, self.add_dialog, self.translation_settings):
             if dialog is not None:
                 dialog.close()

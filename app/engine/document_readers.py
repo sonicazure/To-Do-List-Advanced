@@ -15,6 +15,17 @@ from urllib.parse import unquote, urldefrag
 from xml.etree import ElementTree as ET
 
 
+def decode_bytes_auto(data):
+    if data.startswith((b'\xff\xfe', b'\xfe\xff')):
+        return data.decode('utf-16')
+    for encoding in ('utf-8-sig', 'gb18030'):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            pass
+    return data.decode('utf-8', errors='replace')
+
+
 def read_text(path):
     data = Path(path).read_bytes()
     if data.startswith((b'\xff\xfe', b'\xfe\xff')):
@@ -327,7 +338,7 @@ def read_epub_chapters(path):
             item=manifest.get(ref.get('idref'))
             if item and item.get('media-type') in ('application/xhtml+xml','text/html'):
                 file=posixpath.normpath(posixpath.join(base,unquote(item['href'])))
-                documents[file]=z.read(file).decode('utf-8-sig')
+                documents[file]=decode_bytes_auto(z.read(file))
         documents,targets=book_context(documents,toc)
         chapters, seen = [], set()
         for ref in spine:

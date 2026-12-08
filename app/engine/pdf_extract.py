@@ -2,9 +2,12 @@
 import re
 import hashlib
 import json
+import threading
+import time
 from pathlib import Path
 from statistics import median
 from collections import Counter
+from atomic_io import sha256_file
 from app_config import APP_DIR
 from execution_context import check, report
 from translation_progress import atomic_text
@@ -14,6 +17,7 @@ def _rec(t, x, y, s, p, ph):
     return {"t": t, "x": x, "y": y, "s": s, "p": p, "ph": ph}
 
 
+_OCR_LOCK = threading.RLock()
 _OCR_FULL = None
 _OCR_LATIN = None
 from product_paths import RESOURCES,DATA_ROOT
@@ -23,37 +27,43 @@ LATIN_MODEL_SHA256='e9d7a33667e8aaa702862975186adf2012e3f390cc0f9422865957125f80
 
 def _ocr_full(language='auto'):
     """全文 OCR 专用：双通道检测融合（两种缩放策略漏检的行互补）+ 间隙补扫实例。"""
-    global _OCR_FULL,_OCR_LATIN
-    if language=='latin':
-        if _OCR_LATIN is None:
+    global _OCR_FULL, _OCR_LATIN
+    with _OCR_LOCK:
+        if language == 'latin':
+            if _OCR_LATIN is None:
+                from rapidocr_onnxruntime import RapidOCR
+                if not LATIN_MODEL.is_file() or sha256_file(LATIN_MODEL) != LATIN_MODEL_SHA256:
+                    raise ValueError('其他外文的 OCR 模型缺失或损坏，请恢复resources/ocr 中的拉丁语系模型。')
+                options = {'rec_model_path': str(LATIN_MODEL)}
+                _OCR_LATIN = (
+                    [RapidOCR(det_limit_type='min', det_limit_side_len=2000, **options),
+                     RapidOCR(det_limit_type='max', det_limit_side_len=3000, **options)],
+                    RapidOCR(det_limit_type='min', det_limit_side_len=1200, **options),
+                )
+            return _OCR_LATIN
+        if _OCR_FULL is None:
             from rapidocr_onnxruntime import RapidOCR
-            if not LATIN_MODEL.is_file() or hashlib.sha256(LATIN_MODEL.read_bytes()).hexdigest()!=LATIN_MODEL_SHA256:
-                raise ValueError('其他外文的 OCR 模型缺失或损坏，请恢复resources/ocr 中的拉丁语系模型。')
-            options={'rec_model_path':str(LATIN_MODEL)}
-            _OCR_LATIN=([RapidOCR(det_limit_type='min',det_limit_side_len=2000,**options),
-                         RapidOCR(det_limit_type='max',det_limit_side_len=3000,**options)],
-                         RapidOCR(det_limit_type='min',det_limit_side_len=1200,**options))
-        return _OCR_LATIN
-    if _OCR_FULL is None:
-        from rapidocr_onnxruntime import RapidOCR
-        _OCR_FULL = (
-            [RapidOCR(det_limit_type="min", det_limit_side_len=2000),
-             RapidOCR(det_limit_type="max", det_limit_side_len=3000)],
-            RapidOCR(det_limit_type="min", det_limit_side_len=1200),
-        )
-    return _OCR_FULL
+            _OCR_FULL = (
+                [RapidOCR(det_limit_type="min", det_limit_side_len=2000),
+                 RapidOCR(det_limit_type="max", det_limit_side_len=3000)],
+                RapidOCR(det_limit_type="min", det_limit_side_len=1200),
+            )
+        return _OCR_FULL
 
 
 def _overlap(a, b) -> float:
-    """两框重叠面积 / 较小框面积（一框含另一框也算重复）。"""
+    """两框重叠面积 / 较小框面积（一框含另一框也算重复，防零面积除零）。"""
     ax0, ay0 = min(p[0] for p in a), min(p[1] for p in a)
     ax1, ay1 = max(p[0] for p in a), max(p[1] for p in a)
     bx0, by0 = min(p[0] for p in b), min(p[1] for p in b)
     bx1, by1 = max(p[0] for p in b), max(p[1] for p in b)
-    inter = max(0, min(ax1, bx1) - max(ax0, bx0)) * max(0, min(ay1, by1) - max(ay0, by0))
-    if not inter:
+    inter = max(0.0, min(ax1, bx1) - max(ax0, bx0)) * max(0.0, min(ay1, by1) - max(ay0, by0))
+    if inter <= 0.0:
         return 0.0
-    return inter / min((ax1 - ax0) * (ay1 - ay0), (bx1 - bx0) * (by1 - by0))
+    denom = min((ax1 - ax0) * (ay1 - ay0), (bx1 - bx0) * (by1 - by0))
+    if denom <= 0.0:
+        return 0.0
+    return inter / denom
 
 
 def _merge_ocr(results: list) -> list:
@@ -77,7 +87,7 @@ def _gap_fill(img, merged, strip_eng, rounds: int = 3) -> list:
             ya1 = max(pt[1] for pt in a[0])
             yb0 = min(pt[1] for pt in b[0])
             h = ya1 - min(pt[1] for pt in a[0])
-            if yb0 - ya1 > 1.6 * h:
+            if h > 0 and yb0 - ya1 > 1.6 * h:
                 gaps.append((ya1 - h, yb0 + h))  # 上下各扩一行高，不切行
         if not gaps:
             break
@@ -85,7 +95,10 @@ def _gap_fill(img, merged, strip_eng, rounds: int = 3) -> list:
         for y0, y1 in gaps:
             off = max(0, int(y0))
             band = img[off:min(img.shape[0], int(y1)), :]
-            res, _ = strip_eng(band)
+            if band.size == 0:
+                continue
+            with _OCR_LOCK:
+                res, _ = strip_eng(band)
             for box, txt, s in (res or []):
                 if s >= 0.7 and len(txt.strip()) >= 15:  # 滤掉切行产生的垃圾
                     cands.append(([[pt[0], pt[1] + off] for pt in box], txt, s))
@@ -99,66 +112,83 @@ def _gap_fill(img, merged, strip_eng, rounds: int = 3) -> list:
 _OCR_CACHE_VER = "v3-markers-dual-gapfill-300dpi"
 
 
-def ocr_pages(pdf: Path, page_indices=None,language=None):
+def ocr_pages(pdf: Path, page_indices=None, language=None):
     """无文字层扫描件：RapidOCR 双通道融合 + 间隙补扫，返回带坐标的行记录。
-    逐页增量缓存：大批量或超时重跑时自动续扫。"""
-    import json
+    安全句柄管理 + 节流批量缓存落盘：暂停/异常不锁死 PDF 且大幅减少 fsync。"""
     import numpy as np
     import pymupdf
-    from execution_context import cache_path
-    task_cache=cache_path('ocr.json')
-    cache_dir = DATA_ROOT/'translation/legacy-cache/ocr'
-    if task_cache is None:cache_dir.mkdir(parents=True,exist_ok=True)
-    from execution_context import source_content_identity
-    from execution_context import ocr_language
-    language=language or ocr_language()
+    from execution_context import cache_path, source_content_identity, ocr_language
+    task_cache = cache_path('ocr.json')
+    cache_dir = DATA_ROOT / 'translation/legacy-cache/ocr'
+    if task_cache is None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    language = language or ocr_language()
     identity = source_content_identity() or f"{pdf.resolve()}:{pdf.stat().st_size}:{pdf.stat().st_mtime_ns}"
-    if language=='latin':identity+=':latin:'+LATIN_MODEL_SHA256
+    if language == 'latin':
+        identity += ':latin:' + LATIN_MODEL_SHA256
     cache_file = task_cache or cache_dir / f"{hashlib.sha256(identity.encode()).hexdigest()[:24]}.json"
     cache = {"ver": _OCR_CACHE_VER, "pages": {}}
     if cache_file.exists():
         try:
             c = json.loads(cache_file.read_text(encoding="utf-8"))
-            if c.get("ver") == _OCR_CACHE_VER:
+            if isinstance(c, dict) and c.get("ver") == _OCR_CACHE_VER and isinstance(c.get("pages"), dict):
                 cache = c
         except Exception:
             pass
-    doc = pymupdf.open(str(pdf))
+
     engines, strip_eng = None, None
     pages = []
-    selected = list(page_indices) if page_indices is not None else list(range(len(doc)))
-    for progress, page_index in enumerate(selected, 1):
-        check()
-        i, p = page_index + 1, doc[page_index]
-        key = str(i - 1)
-        if key in cache["pages"]:
-            recs = cache["pages"][key]
-        else:
-            if engines is None:
-                engines, strip_eng = _ocr_full('latin') if language=='latin' else _ocr_full()
-            pix = p.get_pixmap(dpi=300, alpha=False)
-            img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
-            merged = _merge_ocr([eng(img)[0] for eng in engines])
-            merged = _gap_fill(img, merged, strip_eng)
-            scale = p.rect.height / pix.height
-            recs = []
-            for box, txt, _score in merged:
-                x0, y0 = box[0][0] * scale, box[0][1] * scale
-                h = (box[3][1] - box[0][1]) * scale
-                r = _rec(txt, x0, y0, h, i - 1, p.rect.height)
-                r["ocr"] = True
-                r["x1"] = max(pt[0] for pt in box) * scale
-                recs.append(r)
-            recs = merge_detached_markers(recs)
-            cache["pages"][key] = recs
-            atomic_text(cache_file, json.dumps(cache, ensure_ascii=False))
-        for rec in recs:
-            rec['pw'] = p.rect.width
-        pages.append(recs)
-        print(f"    OCR 进度 {progress}/{len(selected)}（原文第 {i} 页）", flush=True)
-        report('ocr', done=progress, total=len(selected), page=i)
-    doc.close()
-    return pages, "RapidOCR双通道融合+间隙补扫（无文字层扫描件）"+('·拉丁语系' if language=='latin' else ''), False
+    dirty_count = 0
+    last_flush = time.monotonic()
+
+    def _flush_cache(*, force=False):
+        nonlocal dirty_count, last_flush
+        if dirty_count == 0:
+            return
+        if force or dirty_count >= 5 or (time.monotonic() - last_flush) >= 3.0:
+            atomic_text(cache_file, json.dumps(cache, ensure_ascii=False), fsync=force)
+            dirty_count = 0
+            last_flush = time.monotonic()
+
+    try:
+        with pymupdf.open(str(pdf)) as doc:
+            selected = list(page_indices) if page_indices is not None else list(range(len(doc)))
+            for progress, page_index in enumerate(selected, 1):
+                check()
+                i, p = page_index + 1, doc[page_index]
+                key = str(i - 1)
+                if key in cache["pages"]:
+                    recs = [dict(r) for r in cache["pages"][key]]
+                else:
+                    if engines is None:
+                        engines, strip_eng = _ocr_full('latin') if language == 'latin' else _ocr_full()
+                    pix = p.get_pixmap(dpi=300, alpha=False)
+                    img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+                    with _OCR_LOCK:
+                        pass_results = [eng(img)[0] for eng in engines]
+                    merged = _merge_ocr(pass_results)
+                    merged = _gap_fill(img, merged, strip_eng)
+                    scale = p.rect.height / pix.height
+                    recs = []
+                    for box, txt, _score in merged:
+                        x0, y0 = box[0][0] * scale, box[0][1] * scale
+                        h = (box[3][1] - box[0][1]) * scale
+                        r = _rec(txt, x0, y0, h, i - 1, p.rect.height)
+                        r["ocr"] = True
+                        r["x1"] = max(pt[0] for pt in box) * scale
+                        recs.append(r)
+                    recs = merge_detached_markers(recs)
+                    cache["pages"][key] = recs
+                    dirty_count += 1
+                    _flush_cache(force=False)
+                for rec in recs:
+                    rec['pw'] = p.rect.width
+                pages.append(recs)
+                print(f"    OCR 进度 {progress}/{len(selected)}（原文第 {i} 页）", flush=True)
+                report('ocr', done=progress, total=len(selected), page=i)
+    finally:
+        _flush_cache(force=True)
+    return pages, "RapidOCR双通道融合+间隙补扫（无文字层扫描件）" + ('·拉丁语系' if language == 'latin' else ''), False
 
 
 LIGATURES=str.maketrans(dict(zip('ﬀﬁﬂﬃﬄﬅﬆ',('ff','fi','fl','ffi','ffl','st','st'))))
@@ -346,10 +376,10 @@ def extract_pages(pdf: Path, page_indices=None,ocr_language=None):
         for i in selected:
             check()
             p = doc[i]
-            txt = p.get_text()
-            native=native_page_rows(p,i)
+            native = native_page_rows(p, i)
+            txt = '\n'.join(r['t'] for r in native)
             from pdf_content import caption_only_page
-            figure=caption_only_page(p,native)
+            figure = caption_only_page(p, native)
             if not figure and (damaged_text_layer(txt) or (len(txt.strip()) < 80 and p.get_images())):
                 scanned.append(i)
             else:

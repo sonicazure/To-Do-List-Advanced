@@ -5,12 +5,13 @@ import math
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QRectF, QPointF, QSize, QBuffer, QIODevice, QByteArray, QEvent, QPropertyAnimation, QEasingCurve, QTimer
-from PySide6.QtGui import QPainter, QColor, QImage, QImageReader, QPixmap, QFontMetrics
+from PySide6.QtCore import Qt, QObject, QRectF, QPointF, QRunnable, QSize, QBuffer, QIODevice, QByteArray, QEvent, QEasingCurve, QThreadPool, QTimer, Signal
+from PySide6.QtGui import QPainter, QColor, QImage, QImageIOHandler, QImageReader, QPixmap, QFontMetrics
 from PySide6.QtWidgets import (QWidget, QLabel, QApplication, QDialog, QPushButton)
 from shiboken6 import isValid
 from .classic_widgets import ClassicModuleTitle, ClassicIcon, native_font, rgba, text_button_style
 from .interaction_motion import native_fades
+from .motion_engine import SmoothAnimation
 from .picture_ocr import PictureOcrRunner
 from .picture_store import PictureStore, EXTENSIONS, MAX_FILE_BYTES
 from .model import DataError
@@ -64,11 +65,11 @@ class PicturePreview(QDialog):
         self._status_timer = QTimer(self)
         self._status_timer.setSingleShot(True)
         self._status_timer.timeout.connect(self._clear_status)
-        self._open_fade = QPropertyAnimation(self, b'windowOpacity', self)
-        self._open_fade.setDuration(140)
-        self._open_fade.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._close_fade = QPropertyAnimation(self, b'windowOpacity', self)
-        self._close_fade.setDuration(110)
+        self._open_fade = SmoothAnimation(self, target=self, prop=b'windowOpacity')
+        self._open_fade.setDuration(130)
+        self._open_fade.setEasingCurve(QEasingCurve.Type.OutQuart)
+        self._close_fade = SmoothAnimation(self, target=self, prop=b'windowOpacity')
+        self._close_fade.setDuration(100)
         self._close_fade.setEasingCurve(QEasingCurve.Type.InCubic)
         self._close_fade.finished.connect(lambda: self._finish_close(self._close_result))
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -297,8 +298,19 @@ class PicturePreview(QDialog):
                    p.fontMetrics().elidedText(self.caption, Qt.ElideMiddle, caption_w))
 
         p.save()
-        p.setClipRect(self.image_area())
-        p.drawPixmap(self.image_rect(), self.pixmap, QRectF(self.pixmap.rect()))
+        area = self.image_area()
+        p.setClipRect(area)
+        dst = self.image_rect()
+        vis = dst.intersected(area)
+        if not vis.isEmpty() and not self.pixmap.isNull() and dst.width() > 0 and dst.height() > 0:
+            pw, ph = float(self.pixmap.width()), float(self.pixmap.height())
+            src = QRectF(
+                (vis.left() - dst.left()) / dst.width() * pw,
+                (vis.top() - dst.top()) / dst.height() * ph,
+                vis.width() / dst.width() * pw,
+                vis.height() / dst.height() * ph,
+            )
+            p.drawPixmap(vis, self.pixmap, src)
         p.restore()
 
         p.setFont(sub_font)
@@ -368,6 +380,30 @@ class PicturePreview(QDialog):
             super().keyPressEvent(event)
 
 
+class _ThumbSignals(QObject):
+    ready = Signal(str, QImage, bool)
+
+
+class _ThumbDecodeTask(QRunnable):
+    def __init__(self, identifier, path, signals):
+        super().__init__()
+        self._identifier = identifier
+        self._path = path
+        self._signals = signals
+
+    def run(self):
+        try:
+            image, _ = read_image(self._path, 600)
+            ok = not image.isNull()
+        except (OSError, ValueError, DataError):
+            image = QImage()
+            ok = False
+        try:
+            self._signals.ready.emit(self._identifier, image, ok)
+        except RuntimeError:
+            pass
+
+
 class PictureBoard(QWidget):
     def __init__(self,host):
         super().__init__(host.body)
@@ -378,6 +414,9 @@ class PictureBoard(QWidget):
         from PySide6.QtCore import QTimer
         self.host=host;self.preview=None;self.cache=OrderedDict();self.error='';self.syncing=False
         self._closed=False;self._cleanup_failed=False;self._retry_at=None;self._retry_delay=1000
+        self._thumb_in_flight=set()
+        self._thumb_signals=_ThumbSignals(self)
+        self._thumb_signals.ready.connect(self._on_thumbnail_ready, Qt.QueuedConnection)
         try:self.store=PictureStore(host.store.directory)
         except (OSError,ValueError,DataError):
             self.store=None;self.error='贴图记录读取失败，原文件已保留。'
@@ -396,7 +435,7 @@ class PictureBoard(QWidget):
         self.undo_button.clicked.connect(self.undo_removal);self.undo_button.setCursor(Qt.PointingHandCursor)
         self.undo_button.setToolTip('恢复刚移除的图片；也可在图片区按 Ctrl+Z')
         row.addWidget(self.undo_button)
-        self.footer=QWidget();self.footer.setFixedHeight(32);self.footer.setLayout(row);root.addWidget(self.footer)
+        self.footer=QWidget();self.footer.setFixedHeight(26);self.footer.setLayout(row);root.addWidget(self.footer)
         self.canvas.changed.connect(self.save_layout)
         self.canvas.rejected.connect(lambda text:host.notice(text,undo=False))
         self.cleanup_timer=QTimer(self);self.cleanup_timer.setSingleShot(True);self.cleanup_timer.setTimerType(Qt.PreciseTimer)
@@ -404,6 +443,60 @@ class PictureBoard(QWidget):
         self.undo_timer=QTimer(self);self.undo_timer.setSingleShot(True);self.undo_timer.setTimerType(Qt.PreciseTimer)
         self.undo_timer.timeout.connect(self.update_undo)
         self.set_progress(*host.store.daily_summary());self.refresh()
+
+    def image_aspect(self, entry):
+        """无像素解码的极速纵横比读取，避免 PictureItem 初始化阻塞主线程。"""
+        identifier = entry['id']
+        cached = self.cache.get(identifier)
+        if cached is not None and not cached.isNull() and cached.height() > 0:
+            return cached.width() / cached.height()
+        if entry.get('w', 0) > 0 and entry.get('h', 0) > 0:
+            return float(entry['w']) / float(entry['h'])
+        if self.store is not None:
+            try:
+                reader = QImageReader(str(self.store.asset(entry)))
+                size = reader.size()
+                if size.isValid() and size.width() > 0 and size.height() > 0:
+                    trans = reader.transformation()
+                    rotated = bool(trans & QImageIOHandler.TransformationRotate90)
+                    w, h = (size.height(), size.width()) if rotated else (size.width(), size.height())
+                    return w / h
+            except (OSError, ValueError, DataError):
+                pass
+        return 1.0
+
+    def thumbnail_async(self, entry):
+        """非阻塞缩略图获取：命中 LRU 即返 QPixmap；未命中派发后台解码并返回 None。"""
+        identifier = entry['id']
+        if identifier in self.cache:
+            self.cache.move_to_end(identifier)
+            return self.cache[identifier]
+        if not self._closed and self.store is not None and identifier not in self._thumb_in_flight:
+            try:
+                path = self.store.asset(entry)
+            except (OSError, ValueError, DataError):
+                self.cache[identifier] = QPixmap()
+                return self.cache[identifier]
+            self._thumb_in_flight.add(identifier)
+            QThreadPool.globalInstance().start(_ThumbDecodeTask(identifier, path, self._thumb_signals))
+        return None
+
+    def _on_thumbnail_ready(self, identifier, image, ok):
+        self._thumb_in_flight.discard(identifier)
+        if self._closed or not isValid(self) or not isValid(self.canvas):
+            return
+        pixmap = QPixmap.fromImage(image) if (ok and not image.isNull()) else QPixmap()
+        self.cache[identifier] = pixmap
+        self.cache.move_to_end(identifier)
+        while len(self.cache) > 64:
+            self.cache.popitem(last=False)
+        item = self.canvas.entries.get(identifier)
+        if item is not None and not pixmap.isNull() and pixmap.height() > 0:
+            real_aspect = pixmap.width() / pixmap.height()
+            if abs(real_aspect - item.aspect) > 1e-3:
+                item.aspect = real_aspect
+                item.refresh_geometry()
+        self.canvas.viewport().update()
 
     def thumbnail(self,entry):
         identifier=entry['id']
@@ -421,12 +514,20 @@ class PictureBoard(QWidget):
         self.refresh_style();self.update_undo()
 
     def refresh_style(self):
-        font=native_font(self.host.font_family,max(8,self.host.font_size-1))
-        self.hint.setStyleSheet('background:transparent;color:'+self.host.theme['sub'])
-        self.fit_progress_text()
-        self.undo_button.setFont(font);self.undo_button.setStyleSheet(text_button_style(self.host.theme,flat=True))
-        self.title.update();self.paper_stack.update();self.canvas.viewport().update()
-        for item in self.canvas.entries.values():item.refresh_geometry();item.update()
+        style_key = (self.host.theme_name, self.host.font_family, self.host.font_size)
+        if style_key != getattr(self, '_board_style_key', None):
+            font = native_font(self.host.font_family, max(7, self.host.font_size - 2))
+            self.hint.setStyleSheet('background:transparent;color:' + self.host.theme['sub'])
+            self.fit_progress_text()
+            self.undo_button.setFont(font)
+            self.undo_button.setStyleSheet(text_button_style(self.host.theme, flat=True))
+            for item in self.canvas.entries.values():
+                item.refresh_geometry()
+                item.update()
+            self._board_style_key = style_key
+        self.title.update()
+        self.paper_stack.update()
+        self.canvas.viewport().update()
 
     def set_progress(self,completed,pending):
         self._progress_values=(completed,pending)
@@ -437,7 +538,7 @@ class PictureBoard(QWidget):
         text=getattr(self,'_progress_text','');width=max(0,self.hint.width())
         key=(text,width,self.host.font_family,self.host.font_size)
         if key==getattr(self,'_progress_font_key',None):return
-        size=max(7,self.host.font_size-1);font=native_font(self.host.font_family,size)
+        size=max(7,self.host.font_size-2);font=native_font(self.host.font_family,size)
         while size>7 and QFontMetrics(font).horizontalAdvance(text)>width:
             size-=1;font=native_font(self.host.font_family,size)
         if QFontMetrics(font).horizontalAdvance(text)>width:

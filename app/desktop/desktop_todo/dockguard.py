@@ -393,6 +393,8 @@ class DesktopGuard:
                 _insert_above(hwnd, previous)
 
     def _exclude_from_peek(self, hwnd):
+        if hwnd in self._peek_original:
+            return
         # This is a set-only DWM attribute (Get returns E_INVALIDARG). These
         # are our own Tk windows, initially using Windows' default FALSE.
         value = W.BOOL(True)
@@ -426,14 +428,16 @@ class DesktopGuard:
             if self._always_on_top:
                 self._raised = True
             now = time.monotonic()
-            if clicked or now >= self._repair_at:
+            busy = getattr(self, "_is_animating", None)
+            animating = bool(busy()) if callable(busy) else False
+            if clicked or (not animating and now >= self._repair_at):
                 self._apply(handles)
                 if activate:
                     # A covered window may already be in the topmost band,
                     # underneath another topmost window. Explicitly reorder it.
                     _position(activate, TOPMOST)
                     _u.SetForegroundWindow(activate)
-                self._repair_at = now + 0.25
+                self._repair_at = now + 1.2
             self._failed = False
         except Exception:
             if not self._failed:

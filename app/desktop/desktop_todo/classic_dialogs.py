@@ -2,7 +2,7 @@
 import weakref
 from functools import lru_cache
 from PySide6.QtCore import (Qt, QTimer, QPoint, QSignalBlocker, QPointF, QRectF, QEvent,
-                            QPropertyAnimation, QEasingCurve, QSize, QObject, QVariantAnimation)
+                            QEasingCurve, QSize, QObject)
 from shiboken6 import isValid
 from PySide6.QtGui import (QFontDatabase, QPainter, QPen, QColor, QPalette, QCursor,
                            QFont, QFontMetrics, QRegion, QPainterPath)
@@ -15,6 +15,7 @@ from .classic_metrics import LIST_TOP
 from .constants import SIZE_CHOICES, THEMES
 from .autostart import get_autostart, set_autostart
 from .interaction_motion import spaced, compact_fields, field_height, native_fades
+from .motion_engine import SmoothAnimation
 
 EDITORIAL_SETTINGS_WIDTH = 324
 EDITORIAL_ADD_WIDTH = 324
@@ -175,14 +176,16 @@ class ClassicDialog(QDialog):
         self._closing_snapshot_started = False
         self._finished = False
         self._close_result = QDialog.Rejected
-        self._open_fade = QVariantAnimation(self)
-        self._open_fade.setDuration(150)
-        self._open_fade.setEasingCurve(QEasingCurve.OutCubic)
+        self._open_fade = SmoothAnimation(self)
+        self._open_fade.setDuration(140)
+        self._open_fade.setEasingCurve(QEasingCurve.Type.OutQuart)
         self._open_fade.valueChanged.connect(self._open_frame)
         self._open_anchor = None
-        self._close_fade = QPropertyAnimation(self, b'windowOpacity', self)
-        self._close_fade.setDuration(110)
-        self._close_fade.setEasingCurve(QEasingCurve.InCubic)
+        self._last_open_y = None
+        self._last_open_alpha_q = -1
+        self._close_fade = SmoothAnimation(self, target=self, prop=b'windowOpacity')
+        self._close_fade.setDuration(100)
+        self._close_fade.setEasingCurve(QEasingCurve.Type.InCubic)
         self._close_fade.finished.connect(lambda: self.finish_close(self._close_result))
         if native_fades():
             self.setWindowOpacity(0.)
@@ -205,11 +208,16 @@ class ClassicDialog(QDialog):
         p.drawPath(path)
 
     def _open_frame(self, value):
-        t = float(value)
-        self.setWindowOpacity(t)
+        t = max(0.0, min(1.0, float(value)))
+        alpha_q = round(t * 255)
+        if alpha_q != self._last_open_alpha_q:
+            self._last_open_alpha_q = alpha_q
+            self.setWindowOpacity(t)
         if self._open_anchor is not None and self._drag_origin is None:
-            offset = round(4 * (1.0 - t))
-            self.move(self._open_anchor.x(), self._open_anchor.y() + offset)
+            new_y = self._open_anchor.y() + round(4 * (1.0 - t))
+            if new_y != self._last_open_y:
+                self._last_open_y = new_y
+                self.move(self._open_anchor.x(), new_y)
 
     def showEvent(self, event):
         self._closing_snapshot_started = False
@@ -218,6 +226,8 @@ class ClassicDialog(QDialog):
         super().showEvent(event)
         if native_fades():
             self._open_fade.stop()
+            self._last_open_y = None
+            self._last_open_alpha_q = -1
             self.setWindowOpacity(0.)
             area = self.screen().availableGeometry() if self.screen() else None
             anchor = QPoint(self.pos())
@@ -416,10 +426,33 @@ class DropdownStyle(QProxyStyle):
         return super().styleHint(hint, option, widget, returnData)
 
 
+def _resolve_theme_host(widget):
+    """兼容嵌套在对话框(window.host)与直接嵌套在主窗(ClassicWindow本身)的下拉控件主题解析。"""
+    if widget is None:
+        return None
+    direct = getattr(widget, 'host', None)
+    if direct is not None and hasattr(direct, 'theme_name'):
+        return direct
+    win = widget.window()
+    if win is not None:
+        if hasattr(win, 'theme_name'):
+            return win
+        win_host = getattr(win, 'host', None)
+        if win_host is not None and hasattr(win_host, 'theme_name'):
+            return win_host
+    return None
+
+
 class SpacedDropdownDelegate(QStyledItemDelegate):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._elide_cache = {}
+        self._fm_key = None
+        self._fm = None
+
     def paint(self, painter, option, index):
         picker = self.parent()
-        host = getattr(picker.window(), 'host', None)
+        host = _resolve_theme_host(picker)
         pal = editorial_palette(host.theme_name if host else '亮色')
         selected = bool(option.state & QStyle.State_Selected)
         painter.save()
@@ -434,16 +467,34 @@ class SpacedDropdownDelegate(QStyledItemDelegate):
         painter.setFont(option.font)
         painter.setPen(QColor(pal['fg']))
         rect = option.rect.adjusted(10, 0, -10, 0)
-        text = QFontMetrics(option.font).elidedText(str(index.data() or ''), Qt.ElideRight, max(0, rect.width()))
+        raw = str(index.data() or '')
+        font_key = option.font.toString()
+        if font_key != self._fm_key:
+            self._fm = QFontMetrics(option.font)
+            self._fm_key = font_key
+            self._elide_cache.clear()
+        elide_key = (raw, rect.width())
+        text = self._elide_cache.get(elide_key)
+        if text is None:
+            text = self._fm.elidedText(raw, Qt.ElideRight, max(0, rect.width()))
+            if len(self._elide_cache) > 512:
+                self._elide_cache.clear()
+            self._elide_cache[elide_key] = text
         painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter, text)
         painter.restore()
 
     def sizeHint(self, option, index):
-        hint = super().sizeHint(option, index)
         picker = self.parent()
-        host = getattr(picker.window(), 'host', None)
-        baseline = native_font(host.font_family, max(8, host.font_size - 1)) if host else picker.font()
-        return QSize(hint.width(), spaced(QFontMetrics(baseline).height() + 4))
+        host = _resolve_theme_host(picker)
+        picker_font = picker.font() if picker is not None else option.font
+        key = (picker_font.toString(), host.font_size if host else 0)
+        cached_h = getattr(self, '_cached_row_h', None)
+        if cached_h is None or getattr(self, '_cached_row_key', None) != key:
+            baseline = picker_font if picker_font.pointSize() > 0 else (native_font(host.font_family, max(8, host.font_size - 1)) if host else option.font)
+            cached_h = spaced(QFontMetrics(baseline).height() + 4)
+            self._cached_row_h = cached_h
+            self._cached_row_key = key
+        return QSize(option.rect.width() or picker.width(), cached_h)
 
 
 class PopupDismissFilter(QObject):
@@ -474,8 +525,8 @@ class DropdownFrame(QFrame):
 
 class FontFamilyPicker(QComboBox):
     """Commit only user choices; long names never enlarge the popup window."""
-    def __init__(self, *, populate_fonts=True):
-        super().__init__()
+    def __init__(self, parent=None, *, populate_fonts=True):
+        super().__init__(parent)
         self.dropdown_style = DropdownStyle(QStyleFactory.create('Fusion'))
         self.dropdown_style.setParent(self)
         self.setStyle(self.dropdown_style)
@@ -494,9 +545,13 @@ class FontFamilyPicker(QComboBox):
             for family in cached_font_families():
                 self.addItem(family, family)
                 self.setItemData(self.count() - 1, family, Qt.ItemDataRole.ToolTipRole)
-        self.dropdown = DropdownFrame(self, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        owner = parent.window() if parent is not None else self
+        self.dropdown = DropdownFrame(owner, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self._popup_style_key = None
+        self._transient_bound_owner = None
         self._popup_view = QListView(self.dropdown)
         self._popup_view.setFrameShape(QFrame.NoFrame)
+        self._popup_view.setUniformItemSizes(True)
         self._popup_view.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self._popup_view.setModel(self.model())
         self._popup_view.setModelColumn(self.modelColumn())
@@ -524,8 +579,11 @@ class FontFamilyPicker(QComboBox):
         self._popup_closing = False
         self._popup_progress = 0.
         self._popup_above = False
+        self._popup_anchor = None
+        self._last_popup_y = None
+        self._last_popup_alpha_q = -1
         self.dismiss_filter = PopupDismissFilter(self)
-        self.popup_fade = QVariantAnimation(self)
+        self.popup_fade = SmoothAnimation(self)
         self.popup_fade.valueChanged.connect(self.set_popup_progress)
         self.popup_fade.finished.connect(self.popup_fade_finished)
 
@@ -555,46 +613,55 @@ class FontFamilyPicker(QComboBox):
             self.dropdown.hide()
             self.dropdown.destroy()
             self.dropdown.setParent(owner, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+            self._transient_bound_owner = None
         if self.popup_view.parentWidget() is not self.dropdown or self.popup_view.isWindow():
             self.popup_view.setParent(self.dropdown, Qt.Widget)
             self.dropdown.layout().addWidget(self.popup_view)
             self.popup_view.show()
-        owner.winId()
-        self.dropdown.winId()
-        self.dropdown.windowHandle().setTransientParent(owner.windowHandle())
-        self._list_viewport = self.popup_view.viewport()
-        self._list_viewport.setMouseTracking(True)
-        self._list_viewport.setAttribute(Qt.WA_Hover)
-        self._list_viewport.installEventFilter(self)
-        QApplication.setEffectEnabled(Qt.UIEffect.UI_AnimateCombo, False)
-        QApplication.setEffectEnabled(Qt.UIEffect.UI_FadeMenu, False)
-        self.popup_view.setFixedWidth(max(1, self.width() - 2))
+        if self._transient_bound_owner is not owner:
+            owner.winId()
+            self.dropdown.winId()
+            if self.dropdown.windowHandle() is not None and owner.windowHandle() is not None:
+                self.dropdown.windowHandle().setTransientParent(owner.windowHandle())
+            self._transient_bound_owner = owner
+            QApplication.setEffectEnabled(Qt.UIEffect.UI_AnimateCombo, False)
+            QApplication.setEffectEnabled(Qt.UIEffect.UI_FadeMenu, False)
+            self._list_viewport = self.popup_view.viewport()
+            self._list_viewport.setMouseTracking(True)
+            self._list_viewport.setAttribute(Qt.WA_Hover)
+            self._list_viewport.installEventFilter(self)
         popup = self.dropdown
-        popup.setCursor(Qt.CursorShape.ArrowCursor)
-        palette = popup.palette()
-        host = getattr(self.window(), 'host', None)
-        pal = editorial_palette(host.theme_name if host else '亮色')
-        popup.border_color = QColor(pal['border'])
-        color = QColor(pal['surface'])
-        palette.setColor(QPalette.ColorRole.Window, color)
-        palette.setColor(QPalette.ColorRole.Base, color)
-        for widget in (popup, self.popup_view, self.popup_view.viewport()):
-            widget.setPalette(palette)
-            widget.setAutoFillBackground(True)
-        self.popup_view.setFont(self.font())
-        self.popup_view.viewport().setFont(self.font())
-        self.popup_view.verticalScrollBar().setStyleSheet(settings_scrollbar_style(host.theme_name if host else '亮色'))
+        host = _resolve_theme_host(self)
+        theme_name = host.theme_name if host else '亮色'
+        font_str = self.font().toString()
+        style_key = (theme_name, font_str, self.width())
+        if style_key != self._popup_style_key:
+            self.popup_view.setFixedWidth(max(1, self.width() - 2))
+            popup.setCursor(Qt.CursorShape.ArrowCursor)
+            palette = popup.palette()
+            pal = editorial_palette(theme_name)
+            popup.border_color = QColor(pal['border'])
+            color = QColor(pal['surface'])
+            palette.setColor(QPalette.ColorRole.Window, color)
+            palette.setColor(QPalette.ColorRole.Base, color)
+            for widget in (popup, self.popup_view, self.popup_view.viewport()):
+                widget.setPalette(palette)
+                widget.setAutoFillBackground(True)
+            self.popup_view.setFont(self.font())
+            self.popup_view.viewport().setFont(self.font())
+            self.popup_view.verticalScrollBar().setStyleSheet(settings_scrollbar_style(theme_name))
+            self._popup_style_key = style_key
         continuing = popup.isVisible() and self._popup_closing
         self._popup_closing = False
         self.popup_open = True
+        self._last_popup_y = None
+        self._last_popup_alpha_q = -1
         self.prepare_popup()
         popup.setAttribute(Qt.WA_TransparentForMouseEvents, False)
         self.set_popup_progress(self._popup_progress if continuing else 0.)
         popup.show()
         popup.raise_()
         self.popup_view.setFocus(Qt.PopupFocusReason)
-        self.prepare_popup()
-        QTimer.singleShot(0, lambda: self.prepare_popup() if isValid(self) and self.popup_open else None)
         self.animate_popup(True)
         QApplication.instance().installEventFilter(self.dismiss_filter)
         self.update()
@@ -602,29 +669,36 @@ class FontFamilyPicker(QComboBox):
     def prepare_popup(self):
         area = self.screen().availableGeometry()
         origin = self.mapToGlobal(QPoint(0, self.height() + 3))
-        self.popup_view.doItemsLayout()
-        height = min(sum(max(1, self.popup_view.sizeHintForRow(i)) for i in range(min(8, self.count()))) + 8, area.height())
+        row_h = max(20, self.popup_view.sizeHintForRow(0)) if self.count() > 0 else 28
+        visible_rows = min(8, self.count())
+        height = min(row_h * visible_rows + 8, area.height())
         popup_y = origin.y()
         if popup_y + height > area.bottom() + 1:
             popup_y = max(area.top(), self.mapToGlobal(QPoint()).y() - height - 3)
         self._popup_above = popup_y < origin.y()
         self.dropdown.setFixedSize(self.width(), height)
         self.dropdown.layout().activate()
-        self.dropdown.move(max(area.left(), min(origin.x(), area.right() - self.width() + 1)), popup_y)
+        anchor_x = max(area.left(), min(origin.x(), area.right() - self.width() + 1))
+        self._popup_anchor = QPoint(anchor_x, popup_y)
+        self.dropdown.move(anchor_x, popup_y)
         self.sync_selection()
         self.set_popup_progress(self._popup_progress)
 
     def set_popup_progress(self, value):
         self._popup_progress = max(0., min(1., float(value)))
         popup = self.dropdown
-        height = max(1, round(popup.height() * self._popup_progress))
-        if self._popup_progress >= 1.:
-            popup.clearMask()
-        else:
-            top = popup.height() - height if self._popup_above else 0
-            popup.setMask(QRegion(0, top, popup.width(), height))
+        # 彻底摒弃每帧 Win32 SetWindowRgn (setMask)，改用零纹理重建开销的淡入 + 轻量微滑
+        if self._popup_anchor is not None:
+            shift = round(5 * (1.0 - self._popup_progress))
+            new_y = self._popup_anchor.y() + (shift if self._popup_above else -shift)
+            if new_y != self._last_popup_y:
+                self._last_popup_y = new_y
+                popup.move(self._popup_anchor.x(), new_y)
         if native_fades():
-            popup.setWindowOpacity(self._popup_progress)
+            alpha_q = round(self._popup_progress * 255)
+            if alpha_q != self._last_popup_alpha_q:
+                self._last_popup_alpha_q = alpha_q
+                popup.setWindowOpacity(self._popup_progress)
         else:
             popup.setWindowOpacity(1.)
 
@@ -634,8 +708,8 @@ class FontFamilyPicker(QComboBox):
         target = 1. if opening else 0.
         distance = abs(target - start)
         with QSignalBlocker(self.popup_fade):
-            self.popup_fade.setDuration(max(1, round((180 if opening else 140) * distance)))
-            self.popup_fade.setEasingCurve(QEasingCurve.OutCubic if opening else QEasingCurve.InCubic)
+            self.popup_fade.setDuration(max(1, round((150 if opening else 110) * distance)))
+            self.popup_fade.setEasingCurve(QEasingCurve.Type.OutQuart if opening else QEasingCurve.Type.InCubic)
             self.popup_fade.setStartValue(start)
             self.popup_fade.setEndValue(target)
             self.popup_fade.setCurrentTime(0)
@@ -718,9 +792,7 @@ class FontFamilyPicker(QComboBox):
             elif event.type() == QEvent.Type.Leave:
                 watched.setCursor(Qt.CursorShape.ArrowCursor)
         if watched is self.dropdown:
-            if event.type() == QEvent.Type.Show:
-                self.prepare_popup()
-            elif event.type() == QEvent.Type.Hide:
+            if event.type() == QEvent.Type.Hide:
                 QApplication.instance().removeEventFilter(self.dismiss_filter)
                 self.popup_fade.stop()
                 self._popup_closing = False
@@ -757,7 +829,6 @@ class FontFamilyPicker(QComboBox):
     def sync_selection(self):
         index = self.model().index(self.currentIndex(), self.modelColumn())
         self.popup_view.setCurrentIndex(index)
-        self.popup_view.doItemsLayout()
         self.popup_view.scrollTo(index, QAbstractItemView.ScrollHint.PositionAtCenter)
 
     def wheelEvent(self, event):
@@ -793,7 +864,7 @@ class FontFamilyPicker(QComboBox):
         super().paintEvent(event)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        host = getattr(self.window(), 'host', None)
+        host = _resolve_theme_host(self)
         pal = editorial_palette(host.theme_name if host else '亮色')
         color = pal['amber'] if self.arrow_hovered() else pal['sub']
         painter.setPen(QPen(QColor(color), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
@@ -917,7 +988,7 @@ class ClassicSettings(ClassicDialog):
         self.type_caption = QLabel('正文排印')
         self.body.addWidget(self.type_caption)
 
-        self.font_picker = FontFamilyPicker()
+        self.font_picker = FontFamilyPicker(self)
         self.font_picker.setMinimumContentsLength(1)
         self.font_picker.activated.connect(lambda index: self.setting('font_family', self.font_picker.itemData(index)))
         self.body.addWidget(self.font_picker)
@@ -1074,7 +1145,7 @@ class ClassicSettings(ClassicDialog):
     def change_opacity(self, value):
         self.host.opacity = value
         self.percent.setText(f'{value}%')
-        self.host.update_surfaces()
+        self.host.update_alpha_surfaces()
         self.host.save_timer.start(200)
 
     def change_autostart(self, value):

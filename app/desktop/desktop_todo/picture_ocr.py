@@ -4,7 +4,7 @@ from pathlib import Path
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, QRunnable, Qt, QThreadPool, Signal
 from PySide6.QtGui import QColor, QImage, QImageReader, QPainter
 
-_ENGINE_LOCK = threading.Lock()
+_ENGINE_LOCK = threading.RLock()
 _ENGINE = None
 
 
@@ -88,7 +88,8 @@ def recognize_image_file(image_path):
         raise ValueError('图片副本不存在。')
     png_bytes = _load_png_bytes(path)
     engine = _get_engine()
-    results, _ = engine(png_bytes)
+    with _ENGINE_LOCK:
+        results, _ = engine(png_bytes)
     return _join_boxes_reading_order(results)
 
 

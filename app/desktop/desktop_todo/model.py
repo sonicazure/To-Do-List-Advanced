@@ -1,10 +1,9 @@
 """Atomic JSON persistence and validation for legacy data migration."""
 from copy import deepcopy
 from datetime import datetime
-import json
-import os
 from pathlib import Path
-import shutil
+
+from atomic_io import DataCorruptionError, atomic_write_json, read_json_safe
 
 DEFAULT_GROUP = "inbox"
 
@@ -23,24 +22,14 @@ class DataError(Exception):
 
 
 def read_json(path):
-    with Path(path).open(encoding="utf-8") as source:
-        return json.load(source)
-
-
-def atomic_json(path, value):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
     try:
-        with temp.open("w", encoding="utf-8") as stream:
-            json.dump(value, stream, ensure_ascii=False, indent=2)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if path.exists():
-            shutil.copy2(path, str(path) + ".bak")
-        os.replace(temp, path)
-    finally:
-        temp.unlink(missing_ok=True)
+        return read_json_safe(path, use_backup=True, strict=True)
+    except DataCorruptionError as exc:
+        raise DataError(str(exc)) from None
+
+
+def atomic_json(path, value, *, backup=True, fsync=True):
+    atomic_write_json(path, value, backup=backup, fsync=fsync)
 
 
 def normalize(data):

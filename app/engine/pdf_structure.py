@@ -146,14 +146,16 @@ def split_body_footnotes(pages: list, do_fn: bool) -> tuple:
             body_size = page_metrics(region)[0]
             gaps = [b['y']-a['y'] for a,b in zip(region,region[1:]) if 2 < b['y']-a['y'] < 80]
             gap = median(gaps) if gaps else 14
+            seen_ref_or_endnote = False
             for i, r in enumerate(region):
+                if i > 0 and (is_reference_heading(region[i - 1]['t']) or ENDNOTES_HEADING.fullmatch(region[i - 1]['t'].strip())):
+                    seen_ref_or_endnote = True
+                if not do_fn or i == 0 or r['y'] < .28*r['ph'] or seen_ref_or_endnote:
+                    continue
                 mark = note_start(r['t'])
-                if not do_fn or i == 0 or r['y'] < .28*r['ph']:
-                    continue
                 # Detect each column separately so a left-column footnote cannot eat right-column prose.
-                if any(is_reference_heading(v['t']) or ENDNOTES_HEADING.fullmatch(v['t'].strip()) for v in region[:i]):
-                    continue
-                before = ' '.join(v['t'] for v in ordered if v not in region[i:])
+                tail_ids = {id(v) for v in region[i:]}
+                before = ' '.join(v['t'] for v in ordered if id(v) not in tail_ids)
                 matched = bool(mark and marker_pattern(mark[0]).search(before))
                 small = median(v['s'] for v in region[i:]) < .92*body_size
                 separated = r['y']-region[i-1]['y'] > 1.45*gap
@@ -165,7 +167,7 @@ def split_body_footnotes(pages: list, do_fn: bool) -> tuple:
                         ((small and (separated or matched)) or (matched and separated))) or (
                         continuation and small and separated and not r.get('heading')
                         and r.get('text_size',r['s'])<.94*body_size):
-                    foot.extend(region[i:]);note_ids.update(id(v) for v in region[i:])
+                    foot.extend(region[i:]);note_ids.update(tail_ids)
                     break
         body_pages.append([r for r in ordered if id(r) not in note_ids])
         if foot:

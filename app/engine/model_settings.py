@@ -7,8 +7,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import tempfile
 from urllib.parse import urlsplit
+
+from atomic_io import atomic_write_json
 
 APP_DIR = Path(__file__).resolve().parent
 from product_paths import DATA_ROOT,CONFIG_ROOT
@@ -63,6 +64,14 @@ def active_profile():
     return validate_profile(profile_for(selected, data))
 
 
+def active_profile_optional():
+    """纯本地归档/原文提取任务读取配置；当前选择不完整时优雅降级，不阻断本地任务。"""
+    try:
+        return active_profile()
+    except ValueError:
+        return {'provider': 'local', 'model': 'local', 'base_url': ''}
+
+
 def profile_for(provider, data=None):
     """Upgrade known former presets at the official endpoint; keep custom profiles."""
     data = read_settings() if data is None else data
@@ -113,13 +122,5 @@ def save_profile(profile, key):
     data['selected'] = profile['provider']
     if key:
         data.setdefault('credentials', {})[credential_id(profile)] = key
-    SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix='.model-settings-', suffix='.tmp', dir=SETTINGS_FILE.parent)
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-            json.dump(data, stream, ensure_ascii=False, indent=2)
-            stream.flush();os.fsync(stream.fileno())
-        os.replace(temporary, SETTINGS_FILE)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+    atomic_write_json(SETTINGS_FILE, data, backup=False, fsync=True)
     return profile

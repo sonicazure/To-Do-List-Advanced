@@ -325,23 +325,42 @@ class AlphaRange(QLineEdit):
     def __init__(self, host):
         super().__init__()
         self.host = host
+        self._hovered = False
         self.setCursor(Qt.IBeamCursor)
-        self.setFixedHeight(30)
-        self.setStyleSheet('QLineEdit {background:transparent;border:none;padding:2px 5px 4px 5px;}')
+        self.setFixedHeight(26)
+        self.setStyleSheet('QLineEdit {background:transparent;border:none;padding:1px 6px 1px 6px;}')
 
     def setReadOnly(self, readonly):
         super().setReadOnly(readonly)
         self.setCursor(Qt.IBeamCursor)
 
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
     def paintEvent(self, event):
+        from PySide6.QtGui import QPainterPath
         painter = QPainter(self)
+        pal = editorial_palette(self.host.theme_name)
+        alpha = min(1.0, self.host.opacity / 100 + .2)
+        rect = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 6.0, 6.0)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setCompositionMode(QPainter.CompositionMode_Source)
-        alpha = min(1, self.host.opacity / 100 + .2)
-        painter.fillRect(self.rect(), rgba(self.host.theme['item'], alpha))
+        painter.fillRect(self.rect(), rgba(self.host.theme['bg'], max(1 / 255, self.host.opacity / 100)))
+        painter.fillPath(path, rgba(pal['surface'], alpha))
         painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
-        painter.setPen(QPen(rgba(self.host.theme['accent'] if self.hasFocus() else self.host.theme['border'], alpha), 1))
-        painter.drawRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5))
+        border = pal['amber'] if (self.hasFocus() or self._hovered) else pal['border']
+        painter.setPen(QPen(rgba(border, min(1.0, alpha + 0.1) if (self.hasFocus() or self._hovered) else alpha), 1.0))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawPath(path)
         painter.end()
         super().paintEvent(event)
 
@@ -350,27 +369,45 @@ class FinalFormatPicker(FontFamilyPicker):
     def __init__(self, host):
         super().__init__(populate_fonts=False)
         self.host = host
+        self._hovered = False
         self.setMinimumContentsLength(4)
         self.setMinimumWidth(0)
-        self.setFixedHeight(30)
+        self.setFixedHeight(26)
         self.setAccessibleName('定稿')
 
+    def enterEvent(self, event):
+        self._hovered = True
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        super().leaveEvent(event)
+
     def paintEvent(self, event):
+        from PySide6.QtGui import QPainterPath
         painter = QPainter(self)
-        t = self.host.theme
-        alpha = min(1, self.host.opacity / 100 + .2)
+        pal = editorial_palette(self.host.theme_name)
+        alpha = min(1.0, self.host.opacity / 100 + .2)
+        rect = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 6.0, 6.0)
         painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
         painter.setCompositionMode(QPainter.CompositionMode_Source)
-        painter.fillRect(self.rect(), rgba(t['item'], alpha))
+        painter.fillRect(self.rect(), rgba(self.host.theme['bg'], max(1 / 255, self.host.opacity / 100)))
+        painter.fillPath(path, rgba(pal['surface'], alpha))
         painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
-        painter.setPen(QPen(rgba(t['accent'] if self.hasFocus() else t['border'], alpha), 1))
-        painter.drawRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5))
+        active = self.hasFocus() or self._hovered or self.popup_open
+        border = pal['amber'] if active else pal['border']
+        painter.setPen(QPen(rgba(border, min(1.0, alpha + 0.1) if active else alpha), 1.0))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawPath(path)
         painter.setFont(self.font())
-        painter.setPen(rgba(t['fg'], 1))
+        painter.setPen(QColor(pal['fg']))
         text = self.currentText() if self.currentIndex() >= 0 else '分别设置'
-        painter.drawText(self.rect().adjusted(5, 0, -22, 0), Qt.AlignLeft | Qt.AlignVCenter, text)
-        painter.setPen(QPen(rgba(t['accent'] if self.arrow_hovered() else t['fg'], 1), 1.5))
-        x, y = self.width() - 12, self.height() / 2
+        painter.drawText(self.rect().adjusted(7, 0, -22, 0), Qt.AlignLeft | Qt.AlignVCenter, text)
+        arrow_color = pal['amber'] if (self.arrow_hovered() or self.popup_open) else pal['sub']
+        painter.setPen(QPen(QColor(arrow_color), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        x, y = self.width() - 12, self.height() / 2.0
         painter.drawLine(QPointF(x - 3, y - 1.5), QPointF(x, y + 1.5))
         painter.drawLine(QPointF(x, y + 1.5), QPointF(x + 3, y - 1.5))
         painter.end()
