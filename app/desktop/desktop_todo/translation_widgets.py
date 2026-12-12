@@ -101,6 +101,13 @@ class ModelStatusCard(QAbstractButton):
         self.update()
         super().leaveEvent(event)
 
+    def refresh_metrics(self):
+        title_font = native_font(self.host.font_family, max(8, self.host.font_size - 1))
+        sub_font = native_font(self.host.font_family, max(8, self.host.font_size - 2))
+        wanted_h = max(48, QFontMetrics(title_font).height() + QFontMetrics(sub_font).height() + 14)
+        if self.height() != wanted_h:
+            self.setFixedHeight(wanted_h)
+
     def paintEvent(self, event):
         pal = editorial_palette(self.host.theme_name)
         p = QPainter(self)
@@ -117,25 +124,29 @@ class ModelStatusCard(QAbstractButton):
 
         title_font = native_font(self.host.font_family, max(8, self.host.font_size - 1))
         sub_font = native_font(self.host.font_family, max(8, self.host.font_size - 2))
+        title_h = max(18.0, float(QFontMetrics(title_font).height()))
+        sub_h = max(15.0, float(QFontMetrics(sub_font).height()))
+        gap = 2.0
+        top_y = max(5.0, (self.height() - (title_h + gap + sub_h)) / 2.0)
 
         action_text = '配置密钥'
         p.setFont(sub_font)
-        action_w = QFontMetrics(sub_font).horizontalAdvance(action_text) + 18
+        action_w = QFontMetrics(sub_font).horizontalAdvance(action_text) + 22
         text_w = max(40.0, self.width() - 28.0 - action_w - 10.0)
 
         p.setFont(title_font)
         p.setPen(QColor(pal['fg']))
         elided_title = QFontMetrics(title_font).elidedText(self._model_title, Qt.ElideRight, int(text_w))
-        p.drawText(QRectF(26.0, 6.0, text_w, 19.0), Qt.AlignLeft | Qt.AlignVCenter, elided_title)
+        p.drawText(QRectF(26.0, top_y, text_w, title_h), Qt.AlignLeft | Qt.AlignVCenter, elided_title)
 
         p.setFont(sub_font)
         p.setPen(QColor(pal['sub']))
         sub_text = 'API 密钥已配置' if self._key_saved else '尚未配置密钥，点击设置'
-        p.drawText(QRectF(26.0, 25.0, text_w, 16.0), Qt.AlignLeft | Qt.AlignVCenter, sub_text)
+        p.drawText(QRectF(26.0, top_y + title_h + gap, text_w, sub_h), Qt.AlignLeft | Qt.AlignVCenter, sub_text)
 
         # Right link + chevron
         p.setPen(QColor(pal['amber']))
-        p.drawText(QRectF(self.width() - action_w - 6.0, 0.0, action_w - 12.0, float(self.height())),
+        p.drawText(QRectF(self.width() - action_w - 6.0, 0.0, action_w - 14.0, float(self.height())),
                    Qt.AlignRight | Qt.AlignVCenter, action_text)
         p.setPen(QPen(QColor(pal['amber']), 1.35, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         cx, cy = self.width() - 12.0, self.height() / 2.0
@@ -150,7 +161,10 @@ class TaskCardDelegate(QStyledItemDelegate):
         self.host = host
 
     def sizeHint(self, option, index):
-        return QSize(option.rect.width(), 64)
+        title_font = native_font(self.host.font_family, max(8, self.host.font_size - 1))
+        sub_font = native_font(self.host.font_family, max(8, self.host.font_size - 2))
+        h = max(64, QFontMetrics(title_font).height() + QFontMetrics(sub_font).height() + 28)
+        return QSize(option.rect.width(), h)
 
     def paint(self, painter, option, index):
         data = index.data(Qt.ItemDataRole.UserRole) or {}
@@ -455,6 +469,7 @@ class TranslationSettings(ClassicDialog):
         apply_dialog_title(self.heading, host)
 
         # Sync live model/key status card
+        self.panel.model_card.refresh_metrics()
         self.panel.refresh_model_status_card()
         self.panel.model_card.update()
 

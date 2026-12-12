@@ -125,6 +125,8 @@ def split_body_footnotes(pages: list, do_fn: bool) -> tuple:
     # Running heads were already removed by pdf_margins using geometry, font
     # and page-number evidence. A second frequency-only pass could erase a
     # legitimate repeated sentence at the top of a page.
+    from pdf_layout import document_body_size
+    doc_body = document_body_size(pages)
     body_pages, fn_pages, physical_notes = [], {}, {}
     for rows in pages:
         clean = [r for r in rows if r.get('caption') or not is_junk(r["t"], set())]
@@ -141,32 +143,65 @@ def split_body_footnotes(pages: list, do_fn: bool) -> tuple:
             if do_fn and ruled is not None:
                 foot.extend(region[ruled:]);note_ids.update(id(v) for v in region[ruled:])
                 continue
-            sizes = [r['s'] for r in region if len(r['t']) > 25]
             from pdf_layout import page_metrics
-            body_size = page_metrics(region)[0]
-            gaps = [b['y']-a['y'] for a,b in zip(region,region[1:]) if 2 < b['y']-a['y'] < 80]
+            body_size = page_metrics(region, doc_body=doc_body)[0]
+            prose_gaps = [
+                b['y'] - a['y'] for a, b in zip(region, region[1:])
+                if 2 < b['y'] - a['y'] < 80
+                and abs(a.get('text_size', a['s']) - body_size) <= max(.8, .15 * body_size)
+                and abs(b.get('text_size', b['s']) - body_size) <= max(.8, .15 * body_size)
+            ]
+            gaps = prose_gaps or [b['y']-a['y'] for a,b in zip(region,region[1:]) if 2 < b['y']-a['y'] < 80]
             gap = median(gaps) if gaps else 14
+            body_left = min((v['x'] for v in region if len(v['t']) > 35 and not v.get('heading') and not v.get('caption')), default=0)
             seen_ref_or_endnote = False
             for i, r in enumerate(region):
                 if i > 0 and (is_reference_heading(region[i - 1]['t']) or ENDNOTES_HEADING.fullmatch(region[i - 1]['t'].strip())):
                     seen_ref_or_endnote = True
                 if not do_fn or i == 0 or r['y'] < .28*r['ph'] or seen_ref_or_endnote:
                     continue
+                if any(v.get('heading') for v in region[i:]):
+                    continue
                 mark = note_start(r['t'])
                 # Detect each column separately so a left-column footnote cannot eat right-column prose.
                 tail_ids = {id(v) for v in region[i:]}
                 before = ' '.join(v['t'] for v in ordered if id(v) not in tail_ids)
                 matched = bool(mark and marker_pattern(mark[0]).search(before))
-                small = median(v['s'] for v in region[i:]) < .92*body_size
+                tail_sizes = [v.get('text_size', v['s']) for v in region[i:]]
+                small = median(tail_sizes) < .92*body_size
                 separated = r['y']-region[i-1]['y'] > 1.45*gap
                 # Small numbered quotations/lists are not footnotes merely
-                # because they occur low on a page. Require a body marker or
-                # an explicit superscript/bracket marker (a rule is handled above).
+                # because they occur low on a page. Require a body marker, an
+                # explicit superscript/bracket marker, or an unmistakable bottom
+                # footnote zone (much smaller font to page bottom + dotted note number)
+                # when OCR corrupted inline superscripts into quotes/asterisks/degree signs.
                 explicit=explicit_note_start(r['t'])
+                has_body_above = any(
+                    not v.get('heading') and not v.get('caption')
+                    and v.get('text_size', v['s']) >= .88 * body_size
+                    for v in region[:i]
+                )
+                at_margin_left = (not body_left) or (r['x'] <= body_left + 26)
+                dotted_num = re.match(r"^\s*(\d{1,3})\.\s+\S", r['t'])
+                typographic_note = bool(
+                    has_body_above and at_margin_left and r['y'] >= .38 * r['ph']
+                    and (separated or r['y'] - region[i-1]['y'] > 1.28 * gap)
+                    and median(tail_sizes) < .86 * body_size
+                    and max(tail_sizes) < .91 * body_size
+                    and dotted_num and not (1400 <= int(dotted_num[1]) <= 2099)
+                )
+                orphan_cont = bool(
+                    previous_notes and has_body_above and at_margin_left and r['y'] >= .60 * r['ph']
+                    and r['y'] - region[i-1]['y'] > 1.75 * gap
+                    and median(tail_sizes) < .83 * body_size
+                    and max(tail_sizes) < .88 * body_size
+                    and not r.get('heading') and not r.get('caption')
+                    and (continuation or r['t'].lstrip()[:1].islower())
+                )
                 if (mark and (matched or explicit) and
-                        ((small and (separated or matched)) or (matched and separated))) or (
-                        continuation and small and separated and not r.get('heading')
-                        and r.get('text_size',r['s'])<.94*body_size):
+                        ((small and (separated or matched)) or (matched and separated))) or typographic_note or (
+                        continuation and at_margin_left and small and separated and not r.get('heading')
+                        and r.get('text_size',r['s'])<.88*body_size) or orphan_cont:
                     foot.extend(region[i:]);note_ids.update(tail_ids)
                     break
         body_pages.append([r for r in ordered if id(r) not in note_ids])
@@ -273,7 +308,26 @@ def join_rich(body_pages: list, *, preceding=None) -> tuple:
         if recs and prev is not None and recs[0]["p"] > prev["p"] + 1 and not adjacent(prev['p'],recs[0]['p']):
             flush()
             prev, pend = None, False
-        for r in recs:
+        idx_r = 0
+        while idx_r < len(recs):
+            r = recs[idx_r]
+            if r.get('caption'):
+                cg = r.get('caption_group')
+                cap_rows = [r]
+                idx_r += 1
+                while idx_r < len(recs) and recs[idx_r].get('caption') and (cg is None or recs[idx_r].get('caption_group') == cg):
+                    cap_rows.append(recs[idx_r])
+                    idx_r += 1
+                # 半页插图图注若遇上方未结束的跨页句子或断词，暂存到当前自然段结束后再输出，绝不拦腰劈断句子
+                if buf and not re.search(r'[.!?。！？]["”’\x27)\]]*$', without_note_marks(buf)):
+                    deferred_captions.append(cap_rows)
+                else:
+                    flush()
+                    emit_captions(cap_rows)
+                    prev, pend = None, False
+                    last_title, last_title_kind = None, None
+                continue
+            idx_r += 1
             if in_refs:
                 r['quote'] = False
                 r.pop('hard_line',None)
@@ -335,7 +389,7 @@ def join_rich(body_pages: list, *, preceding=None) -> tuple:
                 buf and prev is not None and not in_refs
                 and not r.get('heading') and not r.get('byline')
                 and prev.get('column') == r.get('column')
-                and (r['p'] == prev['p'] and 0 <= r['y']-prev['y'] <= 2.2*pinfo[r['p']][1]
+                and (r['p'] == prev['p'] and (0 <= r['y']-prev['y'] <= 2.2*pinfo[r['p']][1] or bool(deferred_captions))
                      or adjacent(prev['p'],r['p']))
                 and continues_citation(buf, st))
             word_continuation = bool(
@@ -343,7 +397,7 @@ def join_rich(body_pages: list, *, preceding=None) -> tuple:
                 and not r.get('chinese_layout')
                 and (adjacent(prev['p'],r['p']) or (r['p']==prev['p']
                      and prev.get('column')==r.get('column')
-                     and 0<=r['y']-prev['y']<=2.2*pinfo[r['p']][1]))
+                     and (0<=r['y']-prev['y']<=2.2*pinfo[r['p']][1] or bool(deferred_captions))))
                 and word_wrap(buf,st))
             text_continuation = citation_continuation or word_continuation
             if text_continuation:
@@ -538,7 +592,11 @@ def footnote_paras(fns: list) -> list:
         # not note 365. Flattened note numbers need a real paragraph boundary.
         flowing_number=(not explicit_note_start(st) and r['x']<=left+3
                         and buf and not re.search(r'[.!?。！？][”"\x27)]?$',buf))
-        if note_start(st) and buf and (explicit_note_start(st) or
+        locator_cont=bool(buf and (
+            re.search(r'(?i)\b(?:pp?|vols?|nos?|ch(?:ap)?|figs?|sec)\.\s*$', buf)
+            or (buf.count('(') > buf.count(')') and re.match(r'^\s*\d{1,4}[)\],.;:]', st))
+        ))
+        if note_start(st) and buf and not locator_cont and (explicit_note_start(st) or
                                       (not flowing_number and not continues_citation(buf,st))):
             paras.append(buf)
             buf = ""
@@ -584,7 +642,18 @@ def assemble_rich(body_pages: list, fn_pages: dict, *, preceding=None) -> tuple:
                 quoted = f"> [!note] {label}\n> {text}\n>\n> ^{anchor}"
                 attached.setdefault(idx, []).append((quoted, {page}))
             else:
-                unmatched.append((f"> [!warning] {label}：未能唯一匹配正文标记，请核对\n> {text}", {page}))
+                # 扫描件/隐藏 OCR 层常把正文上标数字误识为引号/星号/度号；优先按原页归属到该页正文自然段后，避免被堆至全书末尾
+                is_ocr_fn = any(r.get('ocr') or r.get('ocr_layer') for r in fn_pages[page])
+                page_prose = [
+                    i for i, b in enumerate(original_blocks)
+                    if page in pages_of[i] and not b.startswith(('#', '<!--'))
+                ]
+                if is_ocr_fn and page_prose:
+                    idx = candidates[0] if candidates else page_prose[-1]
+                    quoted = f"> [!note] {label}\n> {text}"
+                    attached.setdefault(idx, []).append((quoted, {page}))
+                else:
+                    unmatched.append((f"> [!warning] {label}：未能唯一匹配正文标记，请核对\n> {text}", {page}))
     out, mapped, previous_pages = [], [], set()
     for i,b in enumerate(blocks):
         if previous_pages and pages_of[i] and min(pages_of[i]) > max(previous_pages)+1:

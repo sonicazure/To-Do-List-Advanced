@@ -26,7 +26,7 @@ STATUS = {'queued':'等待中','running':'处理中','complete':'已完成','par
           'paused':'已暂停','blocked':'服务需处理','failed':'失败'}
 STAGE = {'queued':'等待开始','prepare':'读取与恢复结构','ocr':'本地 OCR',
          'ocr_repair':'AI 文本修复','translate':'翻译','verify':'完整性检查','export':'导出','complete':'已完成'}
-FINAL_OPTIONS=[('原文提取','archive'),('中文译文','chinese'),('中外对照','translate')]
+FINAL_OPTIONS=[('原文','archive'),('中译','chinese'),('双语','translate')]
 FINAL_FORMAT={'archive':'original','chinese':'chinese','translate':'bilingual'}
 FORMAT_MODE={value:key for key,value in FINAL_FORMAT.items()}
 
@@ -452,7 +452,7 @@ class TranslationPanel(QDialog):
                 metrics = QFontMetrics(font)
                 label = metrics.horizontalAdvance('范围') + 1
                 draft = metrics.horizontalAdvance('定稿')
-                width = metrics.horizontalAdvance('中外对照') + 27
+                width = max(metrics.horizontalAdvance(text) for text, _ in FINAL_OPTIONS) + 30
                 if label + draft + width + 30 + 24 + 16 + 10 <= self.width() or size <= 7:
                     break
                 size -= 1
@@ -846,7 +846,7 @@ class TranslationPanel(QDialog):
                 ratio, progress_summary = compute_task_progress(row, STATUS, STAGE)
                 scope_desc = row['spec'].get('description') or '全文'
                 fmt = row['spec'].get('final_format', 'original' if row['spec'].get('mode') == 'archive' else 'bilingual')
-                fmt_label = dict((FINAL_FORMAT[v], t) for t, v in FINAL_OPTIONS).get(fmt, '中外对照')
+                fmt_label = dict((FINAL_FORMAT[v], t) for t, v in FINAL_OPTIONS).get(fmt, '双语')
                 stage_text = STAGE.get(row.get('stage', ''), row.get('stage', ''))
                 if details.get('total'):
                     meta = f"{scope_desc} · {stage_text} {details.get('done', 0)}/{details['total']}"
@@ -922,7 +922,7 @@ class TranslationPanel(QDialog):
         repair=spec.get('ocr_repair',True) if spec.get('mode','translate')=='translate' else spec.get('repair',False)
         model=(spec.get('service') or {}).get('model',spec.get('model','deepseek-flash'))
         fmt=spec.get('final_format','original' if spec.get('mode')=='archive' else 'bilingual')
-        label=dict((FINAL_FORMAT[value],text) for text,value in FINAL_OPTIONS).get(fmt,'中外对照')
+        label=dict((FINAL_FORMAT[value],text) for text,value in FINAL_OPTIONS).get(fmt,'双语')
         coverage=row['details']
         check_line=(f"完整性检查：已核对 {coverage.get('coverage_checked',0)}/{coverage.get('coverage_expected',0)} 段\n"
                     if coverage.get('coverage_complete') else '完整性检查：仍有正文需要处理\n' if 'coverage_complete' in coverage else '')

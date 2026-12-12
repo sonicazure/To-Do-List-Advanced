@@ -1,4 +1,4 @@
-"""Original square cards and amber controls, painted at native device resolution.
+"""Editorial task list and amber controls, painted at native device resolution.
 
 性能优化：
 - 全量缓存系统字体族、高 DPI 检测、QFont 模板、颜色 RGB 解析与 Editorial 色板；
@@ -7,17 +7,19 @@
 - AlphaNotice 支持离屏快照单次 blit 淡入淡出，彻底消灭通知栏动画时的 CPU 软件混合开销。
 """
 import math
+from bisect import bisect_left
 from functools import lru_cache
-from PySide6.QtCore import Qt, QRectF, QTimer, QEasingCurve, QEvent, QSignalBlocker, QPoint
+from PySide6.QtCore import Qt, QRectF, QTimer, QEasingCurve, QEvent, QSignalBlocker, QPoint, QPointF
 from PySide6.QtGui import (QPainter, QColor, QPen, QFont, QFontMetrics, QFontMetricsF, QTextDocument,
-                           QTextOption, QAbstractTextDocumentLayout, QPalette, QPainterPath, QFontDatabase, QPixmap, QRegion)
-from PySide6.QtWidgets import QWidget, QAbstractButton, QPlainTextEdit, QApplication, QLabel, QSizePolicy, QFrame
+                           QAbstractTextDocumentLayout, QPalette, QPainterPath, QFontDatabase, QPixmap, QRegion)
+from PySide6.QtWidgets import QWidget, QAbstractButton, QTextEdit, QApplication, QLabel, QSizePolicy, QFrame
 from .icons import paint_icon
-from .classic_metrics import CARD_PADDING_Y, TITLE_SIZE, TRANSLATION_HEADER_HEIGHT, CARD_CIRCLE_LEFT
+from .classic_metrics import CARD_PADDING_Y, CARD_GAP, TITLE_SIZE, TRANSLATION_HEADER_HEIGHT, CARD_CIRCLE_LEFT
 from .motion_engine import SmoothAnimation
+from .task_typography import prepare_task_document, layout_task
 
 SELECTION_BLUE = '#0078D7'
-CARD_RIGHT_SPACE = 28
+CARD_RIGHT_SPACE = 22
 
 
 @lru_cache(maxsize=1)
@@ -195,8 +197,17 @@ class ClassicModuleTitle(QLabel):
         painter.setFont(self.font())
         painter.setPen(QColor(self.host.theme['header_fg']))
         left = self.text_left()
-        painter.drawText(QRectF(left, 0, max(0, self.width() - left - 32), self.height()),
-                         Qt.AlignLeft | Qt.AlignVCenter, self.text())
+        avail_w = max(0.0, self.width() - left - 32.0)
+        fm = QFontMetricsF(self.font())
+        cap_h = fm.capHeight() if fm.capHeight() > 0 else fm.ascent() * 0.72
+        # Place the optical cap-height midline halfway between the 1px top divider
+        # and the PaperStack top edge (height + 6px layout spacing), matching the eye icon.
+        optical_center_y = (1.0 + self.height() + 6.0) / 2.0
+        baseline_y = optical_center_y + cap_h / 2.0
+        painter.save()
+        painter.setClipRect(QRectF(left, 1.0, avail_w, float(self.height()) - 1.0))
+        painter.drawText(QPointF(left, baseline_y), self.text())
+        painter.restore()
 
 
 def text_button_style(theme, flat=False):
@@ -208,9 +219,10 @@ def text_button_style(theme, flat=False):
 
 
 class ClassicIcon(QAbstractButton):
-    def __init__(self, name, label, host):
+    def __init__(self, name, label, host, *, compact=False):
         super().__init__(host)
         self.host, self.name = host, name
+        self.compact = compact
         self._hovered = False
         self._hover_t = 0.0
         self._hover_anim = SmoothAnimation(self)
@@ -284,7 +296,35 @@ class ClassicIcon(QAbstractButton):
             color = QColor(th['accent'])
         else:
             color = blend_color(th['header_fg'], th['accent'], self._hover_t)
-        paint_icon(p, self.name, QRectF(3, 3, 18, 18), color, 1.35)
+        if self.compact:
+            if self.isEnabled() and not self.isDown() and self.name != 'plus':
+                color = blend_color(th['tool'], th['accent'], self._hover_t)
+            size = 18 if self.name == 'plus' else 16
+            inset = (24 - size) / 2
+            paint_icon(p, self.name, QRectF(inset, inset, size, size), color, 1.18)
+        else:
+            paint_icon(p, self.name, QRectF(3, 3, 18, 18), color, 1.35)
+
+
+class ProgressLine(QWidget):
+    """A quiet separator, with progress also expressed in the footer text."""
+    def __init__(self, host):
+        super().__init__(host.todo_footer)
+        self.host = host
+        self.fraction = 0.
+
+    def set_counts(self, completed, pending):
+        total = completed + pending
+        self.fraction = completed / total if total else 0.
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        th = self.host.theme
+        p.fillRect(QRectF(0, .5, self.width(), 1), rgba(th['track'], .8 * self.host.opacity / 100))
+        if self.fraction:
+            p.fillRect(QRectF(0, .25, self.width() * self.fraction, 1.5), QColor(th['ring']))
 
 
 _EDITORIAL_DARK = dict(
@@ -418,7 +458,6 @@ class AlphaNotice(QWidget):
         path = QPainterPath()
         path.addRoundedRect(rect, 4, 4)
         painter.setCompositionMode(QPainter.CompositionMode_Source)
-        painter.fillRect(self.rect(), Qt.transparent)
         painter.fillPath(path, rgba(self.host.theme['panel'], min(1, self.host.opacity / 100 + .2)))
         painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
         painter.setPen(QPen(rgba(self.host.theme['border'], min(1, self.host.opacity / 100 + .2) * 0.8), 1))
@@ -427,16 +466,13 @@ class AlphaNotice(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         if self._snapshot is not None:
-            painter.setCompositionMode(QPainter.CompositionMode_Source)
-            painter.fillRect(self.rect(), Qt.transparent)
-            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
             painter.setOpacity(self._fade_opacity)
             painter.drawPixmap(0, 0, self._snapshot)
             return
         self._paint_chrome(painter)
 
 
-class InlineEdit(QPlainTextEdit):
+class InlineEdit(QTextEdit):
     """Frameless auto-wrapping inline editor: Enter saves, Shift+Enter inserts newline."""
     def __init__(self, card):
         super().__init__(card)
@@ -445,29 +481,33 @@ class InlineEdit(QPlainTextEdit):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setTabChangesFocus(False)
-        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
-        self.document().setDocumentMargin(0)
-        option = QTextOption()
-        option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-        option.setUseDesignMetrics(False)
-        self.document().setDefaultTextOption(option)
-        self._measure = QTextDocument(self)
-        self._measure.setDocumentMargin(0)
-        self._measure.setDefaultTextOption(option)
+        self.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
+        self.setAcceptRichText(False)
+        self._layout_key = None
+        self._in_layout = False
+
+    def load_task(self, text):
+        prepare_task_document(self.document(), self.font(), text)
         self.textChanged.connect(self.card.on_editor_text_changed)
 
     def content_height(self, width):
-        self._measure.setDefaultFont(self.font())
-        self._measure.setPlainText(self.toPlainText() or ' ')
-        self._measure.setTextWidth(max(40, width))
-        return math.ceil(self._measure.size().height())
+        doc = self.document()
+        key = (width, doc.revision())
+        if not self._in_layout and key != self._layout_key:
+            self._in_layout = True
+            try:
+                layout_task(doc, width)
+                self._layout_key = key
+            finally:
+                self._in_layout = False
+        return math.ceil(doc.size().height()) - self.card.leading
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
             self.card.finish_edit(cancel=True)
         elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-                super().keyPressEvent(event)
+                self.textCursor().insertBlock()
             else:
                 self.card.finish_edit()
         else:
@@ -475,7 +515,55 @@ class InlineEdit(QPlainTextEdit):
 
     def focusOutEvent(self, event):
         super().focusOutEvent(event)
-        QTimer.singleShot(0, self.card.finish_edit)
+        # A queued focus-out from the previous edit must not close a reopened row.
+        if self.card.editor is self:
+            QTimer.singleShot(0, self, self._finish_if_current)
+
+    def _finish_if_current(self):
+        if self.card.editor is self and not self.hasFocus():
+            self.card.finish_edit()
+
+
+class TaskListSurface(QWidget):
+    """Paint only the visible gaps, leaving the continuous window background intact."""
+
+    def __init__(self, host):
+        super().__init__()
+        self.host = host
+        self.rows = ()
+        self.gaps = []
+
+    def set_rows(self, rows):
+        self.rows = tuple(rows)
+        self.gaps = [row.y() - CARD_GAP / 2 for row in self.rows[1:]]
+        self.update()
+
+    def paintEvent(self, event):
+        host = self.host
+        if not self.gaps or host.opacity <= 40 or host.dragging_task:
+            return
+        t = (host.opacity - 40) / 60
+        strength = (.16 if host.theme_name == '暗色' else .15) * t * t * (3 - 2 * t)
+        clip = event.rect()
+        p = QPainter(self)
+        dpr = self.devicePixelRatioF()
+        rule_px = max(1, round(dpr))
+        for i in range(bisect_left(self.gaps, clip.top()), len(self.gaps)):
+            y = self.gaps[i]
+            if y >= clip.bottom() + 1:
+                break
+            a, b = self.rows[i:i + 2]
+            if (a.editor or b.editor or a.motion.state() == SmoothAnimation.State.Running
+                    or b.motion.state() == SmoothAnimation.State.Running):
+                continue
+            alpha = strength * (1 - max(a._hover_t, b._hover_t)) * min(a._card_opacity, b._card_opacity)
+            if alpha > 0:
+                left = a.text_left + a.hang
+                width = a.width() - CARD_RIGHT_SPACE - left
+                top = round(y * dpr - rule_px / 2) / dpr
+                p.fillRect(QRectF(left, top, width, rule_px / dpr),
+                           rgba(host.theme['fg'], alpha))
+        p.end()
 
 
 class ClassicCard(QWidget):
@@ -486,11 +574,6 @@ class ClassicCard(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.doc = QTextDocument(self)
-        self.doc.setDocumentMargin(0)
-        option = QTextOption()
-        option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-        option.setUseDesignMetrics(False)
-        self.doc.setDefaultTextOption(option)
         self.editor = None
         self.hover = False
         self.delete_hover = False
@@ -518,6 +601,7 @@ class ClassicCard(QWidget):
         self.drop_after = False
         self.motion = SmoothAnimation(self, target=self, prop=b'pos')
         self.motion.setDuration(190)
+        self.motion.finished.connect(self._update_gaps)
         self.motion.setEasingCurve(QEasingCurve.Type.OutQuart)
         self.click_timer = QTimer(self)
         self.click_timer.setSingleShot(True)
@@ -527,12 +611,19 @@ class ClassicCard(QWidget):
         self.hold_timer.timeout.connect(self.begin_drag)
         self.refresh()
 
+    def _update_gaps(self):
+        surface = self.host.content
+        surface.update(0, self.y() - CARD_GAP, self.width(), CARD_GAP)
+        surface.update(0, self.y() + self.height(), self.width(), CARD_GAP)
+
     def set_card_opacity(self, value):
         self._card_opacity = max(0.0, min(1.0, float(value)))
+        self._update_gaps()
         self.update()
 
     def _set_hover_t(self, value):
         self._hover_t = float(value)
+        self._update_gaps()
         self.update()
 
     def _animate_hover(self, target):
@@ -551,14 +642,17 @@ class ClassicCard(QWidget):
 
     def refresh(self):
         self.layout_revision = getattr(self, 'layout_revision', 0) + 1
-        self._height_width = None
         self._cached_origin_key = None
         self._text_pixmap = None
         self._text_pixmap_key = None
         font = native_font(self.host.font_family, self.host.font_size, self.host.font_bold)
         font.setStrikeOut(bool(self.task['done']))
-        self.doc.setDefaultFont(font)
-        self.doc.setPlainText(self.task['text'])
+        # Reordering and theme changes should not reshape every paragraph.
+        key = (font.key(), self.devicePixelRatioF(), self.task['text'])
+        if key != getattr(self, '_document_key', None):
+            self.hang, self.leading = prepare_task_document(self.doc, font, self.task['text'])
+            self._document_key = key
+            self._height_width = None
         self.setAccessibleName(self.task['text'])
         fm = QFontMetricsF(font)
         self.first_line_height = fm.height()
@@ -566,8 +660,8 @@ class ClassicCard(QWidget):
         self.first_line_center = fm.ascent() - (fm.capHeight() * 0.48 if fm.capHeight() > 0 else fm.ascent() * 0.38)
         self.check_size = max(16, round((self.host.font_size + 10) * .75))
         self.circle_left = CARD_CIRCLE_LEFT
-        self.circle_diameter = self.check_size - 4.44
-        self.text_left = round(2 * self.circle_left + self.circle_diameter)
+        self.circle_diameter = self.check_size - 5
+        self.text_left = round(2 * self.circle_left + self.circle_diameter) - self.hang
         self.update()
 
     def height_for_width(self, width):
@@ -577,10 +671,10 @@ class ClassicCard(QWidget):
             return math.ceil(max(editor_height, self.check_size)) + 2 * CARD_PADDING_Y
         if self._height_width == width:
             return self._cached_height
-        self.doc.setTextWidth(max(40, width - self.text_left - CARD_RIGHT_SPACE))
+        layout_task(self.doc, max(40, width - self.text_left - CARD_RIGHT_SPACE))
         self._height_width = width
         self._cached_origin_key = None
-        self._cached_height = math.ceil(max(self.doc.size().height(), self.check_size)) + 2 * CARD_PADDING_Y
+        self._cached_height = math.ceil(max(self.doc.size().height() - self.leading, self.check_size)) + 2 * CARD_PADDING_Y
         return self._cached_height
 
     def _text_origin_y(self):
@@ -592,7 +686,7 @@ class ClassicCard(QWidget):
             return float(CARD_PADDING_Y)
         key = (self.width(), self.height(), self.layout_revision)
         if key != self._cached_origin_key:
-            content_h = self.doc.size().height()
+            content_h = self.doc.size().height() - self.leading
             self._cached_origin_y = (
                 (self.height() - content_h) / 2.0
                 if content_h <= self.first_line_height + 2.0
@@ -611,8 +705,9 @@ class ClassicCard(QWidget):
         return QRectF(0, 0, max(24.0, self.text_left - 2.0), float(self.height()))
 
     def delete_rect(self):
-        center_y = self._text_origin_y() + self.first_line_center
-        return QRectF(self.width() - 26, center_y - 11.0, 22, 22)
+        # Keep a stable, square target outside the document in both display modes.
+        return QRectF(self.width() - CARD_RIGHT_SPACE, (self.height() - CARD_RIGHT_SPACE) / 2,
+                      CARD_RIGHT_SPACE, CARD_RIGHT_SPACE)
 
     def set_flash_strength(self, value):
         self.flash_strength = float(value)
@@ -626,7 +721,7 @@ class ClassicCard(QWidget):
         sz = (self.width(), self.height())
         if sz != self._cached_path_size or self._cached_rounded_path is None:
             path = QPainterPath()
-            path.addRoundedRect(QRectF(0.0, 0.0, float(sz[0]), float(sz[1])), 3.0, 3.0)
+            path.addRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 7, 7)
             self._cached_rounded_path = path
             self._cached_path_size = sz
         return self._cached_rounded_path
@@ -653,54 +748,67 @@ class ClassicCard(QWidget):
         return pm
 
     def paintEvent(self, event):
+        if self._card_opacity <= 0.001:
+            return
         p = QPainter(self)
         p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
-        if self._card_opacity <= 0.001:
-            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-            p.fillRect(event.rect(), Qt.transparent)
-            return
         th, alpha = self.host.theme, self.host.opacity / 100
-        rect = QRectF(self.rect())
-        rounded = self._rounded_path()
         card_op = self._card_opacity
-
-        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-        p.fillRect(event.rect(), Qt.transparent)
         dragging = self.host.card_drag.card is self
-        hover_mix = 1.0 if dragging else self._hover_t
-        background_alpha = max(1 / 255, min(1, alpha + (.2 if dragging else .2 * self.flash_strength))) * card_op
-        resting = blend_color(th['paper'], th['bg'], 0.38) if self.task['done'] else th['paper']
-        background = blend_color(resting, th['hover'], hover_mix)
-        if self.flash_strength > 0.001:
-            background = blend_color(background, th['accent'], .25 * self.flash_strength)
-        p.fillPath(rounded, rgba(background, background_alpha))
-
-        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-        if card_op < 0.999:
-            p.setOpacity(card_op)
-        border_color = th['accent'] if dragging else th['card_border']
-        border_alpha = min(1.0, alpha + 0.25) if dragging else alpha * (0.75 if self.task['done'] else 1.0)
-        p.setPen(QPen(rgba(border_color, border_alpha), 1))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRoundedRect(rect.adjusted(.5, .5, -.5, -.5), 3.0, 3.0)
-
+        hover = 1.0 if dragging or self.editor else self._hover_t
+        # The parent owns the sheet. Never erase it, including during deletion.
+        # Replace just the highlight with the target alpha so translucent rows
+        # don't stack two layers of background, even on a fractional-DPI edge.
+        if hover or self.flash_strength or self.motion.state() == SmoothAnimation.State.Running:
+            surface = blend_color(th['bg'], th['hover'], hover * card_op)
+            surface = blend_color(surface, th['accent'], .24 * self.flash_strength * card_op)
+            extra = max(.12 * hover, .2 * self.flash_strength, .35 if dragging else 0.)
+            opacity = max(1 / 255, min(1., alpha + extra * card_op))
+            p.setCompositionMode(QPainter.CompositionMode_Source)
+            p.fillPath(self._rounded_path(), rgba(surface, opacity))
+            p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        p.setOpacity(card_op)
+        if dragging:
+            p.setPen(QPen(rgba(th['ring'], .75), 1))
+            p.drawPath(self._rounded_path())
         circle = self.circle_rect()
-        ink = th['sub'] if self.task['done'] else th['accent']
-        p.setPen(QPen(QColor(ink), 2.1 if self.task['done'] else 1.9))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawEllipse(circle)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(rgba(ink, .72 if self.task['done'] else .16))
-        p.drawEllipse(circle.adjusted(2.4, 2.4, -2.4, -2.4))
+        ink = blend_color(th['ring'], th['accent'], hover)
+        if self.task['done']:
+            p.setPen(Qt.NoPen)
+            p.setBrush(ink)
+            p.drawEllipse(circle.adjusted(-.6, -.6, .6, .6))
+            paint_icon(p, 'check', circle, th['on_accent'], 2)
+        else:
+            p.setPen(QPen(ink, 1.4))
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(circle)
 
         if self.editor is None:
             text_color = th['sub'] if self.task['done'] else th['fg']
-            pm = self._get_text_pixmap(text_color)
-            p.drawPixmap(self.text_left, round(self._text_origin_y()), pm)
+            top = round(self._text_origin_y())
+            # A pasted document can span many screens. Paint only the visible
+            # portion instead of allocating one screen-width bitmap per line.
+            if self.height() * self.devicePixelRatioF() > 4096:
+                p.save()
+                p.translate(self.text_left, top)
+                ctx = QAbstractTextDocumentLayout.PaintContext()
+                ctx.clip = QRectF(event.rect()).translated(-self.text_left, -top)
+                ctx.palette.setColor(QPalette.Text, QColor(text_color))
+                self.doc.documentLayout().draw(p, ctx)
+                p.restore()
+            else:
+                pm = self._get_text_pixmap(text_color)
+                p.drawPixmap(self.text_left, top, pm)
         if self._hover_t > 0.02 and not dragging and self.editor is None:
             p.save()
             p.setOpacity(self._hover_t * card_op)
-            paint_icon(p, 'close', self.delete_rect().adjusted(4, 4, -4, -4), th['accent'] if self.delete_hover else th['sub'])
+            target = self.delete_rect()
+            if self.delete_hover:
+                p.setPen(Qt.NoPen)
+                p.setBrush(rgba(th['accent'], .13))
+                p.drawEllipse(target.adjusted(2, 2, -2, -2))
+            paint_icon(p, 'close', target.adjusted(5, 5, -5, -5),
+                       th['accent'] if self.delete_hover else th['sub'], 1.65)
             p.restore()
 
     def enterEvent(self, event):
@@ -728,6 +836,9 @@ class ClassicCard(QWidget):
         self.press_point = event.position().toPoint()
         self.press_global = event.globalPosition().toPoint()
         self.press_delete = self.delete_rect().contains(event.position())
+        if self.press_delete and self._hover_t <= .02:
+            self.pressed = False
+            return
         self.press_circle = (not self.press_delete) and self.circle_hit_rect().contains(event.position())
         if not self.press_delete and not self.press_circle:
             self.hold_timer.start(450)
@@ -758,14 +869,14 @@ class ClassicCard(QWidget):
         point = event.position().toPoint()
         if not self.rect().contains(point) or (point - self.press_point).manhattanLength() > QApplication.startDragDistance():
             return
-        if self.press_delete and self.delete_rect().contains(point):
+        if self.press_delete and self.delete_rect().contains(event.position()):
             self.click_timer.stop()
             self.host.delete_task(self.task['id'])
         elif self.press_circle and self.circle_hit_rect().contains(event.position()):
             # Zero-latency completion toggle on the circle target.
             self.click_timer.stop()
             self.host.toggle_task(self.task['id'])
-        elif not self.press_delete and not self.delete_rect().contains(point):
+        elif not self.press_delete and not self.delete_rect().contains(event.position()):
             self.click_timer.start(250)
 
     def mouseDoubleClickEvent(self, event):
@@ -799,10 +910,10 @@ class ClassicCard(QWidget):
         self.editor.setFont(native_font(self.host.font_family, self.host.font_size, self.host.font_bold))
         th = self.host.theme
         self.editor.setStyleSheet(
-            f"QPlainTextEdit {{background:{th['hover']};color:{th['fg']};border:none;"
+            f"QTextEdit {{background:transparent;color:{th['fg']};border:none;"
             f"selection-background-color:{SELECTION_BLUE};selection-color:#FFFFFF;padding:0;}}"
         )
-        self.editor.setPlainText(self.task['text'])
+        self.editor.load_task(self.task['text'])
         self.place_editor()
         self.editor.show()
         self.editor.selectAll()
@@ -812,7 +923,7 @@ class ClassicCard(QWidget):
         self.update()
 
     def on_editor_text_changed(self):
-        if self.editor is None:
+        if self.editor is None or self.editor._in_layout:
             return
         wanted = self.height_for_width(self.width())
         if wanted != self.height():
@@ -825,7 +936,7 @@ class ClassicCard(QWidget):
             text_width = max(40, self.width() - self.text_left - CARD_RIGHT_SPACE)
             editor_height = max(math.ceil(self.first_line_height), self.editor.content_height(text_width)) + 2
             top = max(0, round(self._text_origin_y()))
-            self.editor.setGeometry(self.text_left, top, text_width, editor_height)
+            self.editor.setGeometry(self.text_left, top, text_width, editor_height + self.leading)
 
     def resizeEvent(self, event):
         self.place_editor()

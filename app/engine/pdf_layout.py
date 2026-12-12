@@ -118,28 +118,65 @@ def mark_outline_titles(pages,outline):
     return pages
 
 
-def page_metrics(rows):
-    prose=[r for r in rows if len(r['t'])>40 and not r.get('heading')
+def document_body_size(pages):
+    page_medians = []
+    for rows in pages:
+        prose = [
+            r.get('text_size', r['s']) for r in rows
+            if len(r['t'].strip()) > 42 and not r.get('heading') and not r.get('caption')
+            and r.get('footnote_top') is None and .10 * r['ph'] < r['y'] < .80 * r['ph']
+        ]
+        if len(prose) >= 4:
+            prose.sort()
+            page_medians.append(median(prose[len(prose) // 2:]))
+    return median(page_medians) if len(page_medians) >= 3 else None
+
+
+def page_metrics(rows, doc_body=None):
+    prose=[r for r in rows if len(r['t'])>40 and not r.get('heading') and not r.get('caption')
            and r.get('footnote_top') is None and r['y']<.88*r['ph']]
+    if len(prose) < 2 and doc_body:
+        font = Counter(r.get('font', '') for r in rows).most_common(1)
+        return float(doc_body), float(doc_body) * 1.3, font[0][0] if font else ''
     sizes=[r.get('text_size',r['s']) for r in prose] or [r['s'] for r in rows]
     common=Counter(round(s*2)/2 for s in sizes)
     mode=max(common,key=lambda n:(common[n],-n)) if common else 12
     upper=Counter(round(r.get('text_size',r['s'])*2)/2 for r in prose if r['y']<.42*r['ph'])
     established=[size for size,count in upper.items() if count>=2]
-    if established:mode=max(established)
-    body=median(s for s in sizes if abs(s-mode)<=.26) if sizes else 12
-    main=[r for r in prose if abs(r.get('text_size',r['s'])-body)<.35] or prose
+    if established:
+        mode=max(established)
+    elif len(prose) >= 5:
+        ordered_prose = sorted(prose, key=lambda r: r['y'])
+        top_cluster = [r.get('text_size', r['s']) for r in ordered_prose[:min(6, len(ordered_prose))]]
+        top_med = median(top_cluster[:3]) if len(top_cluster) >= 3 else 0
+        if top_med >= mode * 1.18 and sum(1 for r in ordered_prose if abs(r.get('text_size', r['s']) - top_med) <= max(0.8, 0.10 * top_med)) >= 3:
+            mode = round(top_med * 2) / 2
+    if doc_body and mode < 0.84 * doc_body:
+        near_doc = [s for s in sizes if abs(s - doc_body) <= 0.16 * doc_body]
+        if near_doc:
+            mode = round(median(near_doc) * 2) / 2
+    is_ocr_like = any(r.get('ocr') or r.get('ocr_layer') for r in rows)
+    tol = max(.26, .10 * mode) if is_ocr_like else .26
+    near = [s for s in sizes if abs(s - mode) <= tol]
+    body = median(near) if near else (median(sizes) if sizes else 12)
+    main_tol = max(.35, .12 * body) if is_ocr_like else .35
+    main=[r for r in prose if abs(r.get('text_size',r['s'])-body)<main_tol] or prose
     gaps=[b['y']-a['y'] for a,b in zip(main,main[1:]) if .6*body<b['y']-a['y']<2.2*body]
     leading=median(gaps) if gaps else body*1.3
     font=Counter(r.get('font','') for r in main).most_common(1)
     return body,leading,font[0][0] if font else ''
 
 
-def mark_headings(pages):
+def mark_headings(pages, doc_body=None):
     groups=[]
     for rows in pages:
         if not rows:continue
-        body,leading,body_font=page_metrics(rows)
+        body,leading,body_font=page_metrics(rows, doc_body=doc_body)
+        prose_widths = [
+            r.get('x1', r['x']) - r['x'] for r in rows
+            if len(r['t']) > 40 and 'x1' in r and abs(r.get('text_size', r['s']) - body) <= max(.6, .14 * body)
+        ]
+        measure_w = median(prose_widths) if prose_widths else 0
         for i,r in enumerate(rows):
             text=r['t'].strip();words=text.split();ratio=r.get('text_size',r['s'])/max(1,body)
             previous=rows[i-1] if i else None
@@ -148,10 +185,18 @@ def mark_headings(pages):
             if previous and previous.get('outline_depth') is not None:
                 before=r['y']-previous.get('y1',previous['y'])+min(previous['s'],body*1.2)
             after=following['y']-r['y'] if following else float('inf')
-            if r.get('outline_depth') is not None or r.get('footnote_top') is not None:continue
+            if r.get('outline_depth') is not None or r.get('footnote_top') is not None or r.get('caption'):continue
             if re.fullmatch(r'[A-Za-z](?:[ \t]+[A-Za-z]){1,15}',text):continue
             if (previous and previous.get('column')==r.get('column')
                     and 0<before<2.2*leading and wrapped_word_continues(previous['t'],text)):
+                continue
+            line_w = r.get('x1', r['x']) - r['x']
+            if measure_w > 0 and line_w > 0.78 * measure_w and re.search(r'[A-Za-z]-$', text):
+                continue
+            if (previous and not previous.get('heading') and not previous.get('byline') and not previous.get('caption')
+                    and previous.get('column') == r.get('column') and 0 < before < 1.48 * leading
+                    and ratio < 1.32
+                    and not re.search(r'[.!?:;。！？：；]["”’\x27)\]*°®0-9]*$', previous['t'].strip())):
                 continue
             # 姓名的字体常比正文大，不能把标题下方的作者认作小标题。
             name_words=[w for w in re.sub(r'[,()]',' ',text).split()
@@ -181,7 +226,11 @@ def mark_headings(pages):
             cover_credit=(r['p']==0 and i<=2 and r['y']<.35*r['ph'] and after>1.6*leading)
             if byline or (credit_names and (credit_context or cover_credit)):
                 r['byline']=True;continue
+            alpha=[c for c in text if c.isalpha()]
+            numbered=numbered_heading_level(text)
             if (not words or len(text)>190 or len(words)>25 or r.get('quote') or ratio<.84
+                    or (len(alpha) < 2 and not numbered and not any('\u4e00' <= c <= '\u9fff' for c in text))
+                    or (len(words) == 1 and text.islower() and not known)
                     or re.match(r'(?i)^(?:https?://|doi\b|figure\s+\d|table\s+\d|fig\.\s*\d|图\s*\d|表\s*\d)',text)
                     or re.fullmatch(r'[\dIVXLCDMivxlcdm.()]+',text)
                     or re.fullmatch(r'[\d\s./-]+',text)
@@ -189,11 +238,10 @@ def mark_headings(pages):
                     or (any(ch.isdigit() for ch in text) and re.fullmatch(r'[0-9iIlLoOBsS\s./\-]+',text))
                     or (text.startswith(('"', '“')) and not text.endswith(('"', '”')) and text[1:2].islower())):
                 continue
-            numbered=numbered_heading_level(text)
             distinct=bool(r.get('font') and body_font and r['font']!=body_font)
-            styled=distinct or r.get('bold') or ratio>=1.035
+            is_ocr_row = bool(r.get('ocr') or r.get('ocr_layer'))
+            styled=distinct or r.get('bold') or ratio>=(1.14 if is_ocr_row else 1.035)
             isolated=before>1.55*leading and after>1.08*leading
-            alpha=[c for c in text if c.isalpha()]
             caps=len(alpha)>=4 and all(c.isupper() for c in alpha)
             title_case=sum(w[0].isupper() for w in words)/len(words)>=.55
             terminal=bool(re.search(r'[.,!;，。！；]$',text))
@@ -205,13 +253,14 @@ def mark_headings(pages):
                 and len(words)<=12 and len(text)<=92 and not terminal)
             if display_section:
                 r['section_heading']=True
-            candidate=((ratio>=1.28 and not r.get('italic') and not terminal)
+            full_prose_line = bool(measure_w > 0 and line_w > 0.84 * measure_w and not caps and not known and not numbered)
+            candidate=(((ratio>=1.28 and not full_prose_line) and not r.get('italic') and not terminal)
                 or display_section
-                or (ratio>=.94 and styled and isolated and not terminal
+                or (ratio>=.94 and styled and isolated and not terminal and not full_prose_line
                     and (not r.get('italic') or ratio>=1.05) and len(text)<=95)
                 or (known and (before>1.3*leading or after>1.3*leading or styled))
                 or (ratio>=.94 and numbered and isolated and (styled or numbered>2 or title_case) and not terminal)
-                or (ratio>=.94 and isolated and not terminal and len(words)<=18 and (caps or title_case)))
+                or (ratio>=.94 and isolated and not terminal and not full_prose_line and len(words)<=18 and (caps or title_case)))
             wrapped=(following and 0<following['y']-r['y']<1.5*leading
                 and len(following['t'])<190 and not re.search(r'[.!;。！；]$',text)
                 and ((distinct and following.get('font')==r.get('font'))
@@ -232,18 +281,19 @@ def mark_headings(pages):
             join=False
             if current and previous and previous.get('heading'):
                 same_font=(not previous.get('font') or not r.get('font') or previous['font']==r['font'])
-                threshold=1.15 if r.get('ocr') else 1.4
+                is_ocr_row = bool(r.get('ocr') or r.get('ocr_layer'))
+                threshold=1.15 if is_ocr_row else 1.4
                 large=previous['s']>=threshold*body and r['s']>=threshold*body
-                if large and not r.get('ocr'):
+                if large and not is_ocr_row:
                     large=(abs(previous['s']-r['s'])<=.06*max(previous['s'],r['s'])
                         or current[0]['t'].isupper()
                         or heading_continues(current[0]['t'],r['t'],True))
                 close=0<=r['y']-previous['y']<=max(leading*1.4,previous['s']*1.4)
-                close=close and abs(previous['s']-r['s'])<=.06*max(previous['s'],r['s'])
+                close=close and abs(previous['s']-r['s'])<=(.14 if is_ocr_row else .06)*max(previous['s'],r['s'])
                 geometric_leading=max(leading,max(previous['s'],r['s'])*1.3) if large else leading
                 a,b=previous,r
-                if r.get('ocr') and large:
-                    # OCR 框高受升降部、斜体和检测边缘影响，不能当精确字号。
+                if is_ocr_row and large:
+                    # OCR / 隐藏扫描层框高受升降部、斜体和检测边缘影响，不能当精确字号。
                     a,b=dict(previous,s=max(previous['s'],r['s'])),dict(r,s=max(previous['s'],r['s']))
                 join=(same_heading_group(a,b,geometric_leading) and (large or (same_font and close))
                     and not HEADING_WORD_RE.match(r['t']) and not HEADING_WORD_RE.match(previous['t'])
@@ -270,8 +320,8 @@ def mark_headings(pages):
         for row in group:row['heading_group']=f"{first['p']}:{index}"
         score=round(max(r.get('text_size',r['s']) for r in group)/max(1,body)*100)
         scores.append(score)
-    # 文字层的字号是精确值，不能为容忍 OCR 框高波动而压平其层级。
-    precise={score for (group,_),score in zip(groups,scores) if not group[0].get('ocr')}
+    # 原生电子排版文字层的字号是精确值；本地 OCR 与扫描件隐藏 OCR 层（ocr_layer）存在框高抖动，统一按鲁棒带宽聚类。
+    precise={score for (group,_),score in zip(groups,scores) if not group[0].get('ocr') and not group[0].get('ocr_layer')}
     anchors=[];assigned={}
     for score in sorted(precise,reverse=True):
         if not anchors or anchors[-1]-score>4:anchors.append(score)
@@ -336,7 +386,10 @@ def analyze_pages(pages,outline=None):
                 continue
             clean.append(r)
         result.append(clean)
-    return mark_headings(result)
+    doc_body = document_body_size(result)
+    from pdf_content import mark_inpage_captions
+    result = mark_inpage_captions(result, doc_body_size=doc_body)
+    return mark_headings(result, doc_body=doc_body)
 
 
 def reading_order(rows):
@@ -456,8 +509,9 @@ def mark_lineated_text(pages, preceding=None):
 def mark_quote_regions(pages):
     """识别同字号的缩排引文及独立小字号引文，保留原来的正文边界。"""
     previous_page = []
+    doc_body = document_body_size(pages)
     for rows in pages:
-        body_size,leading,body_font=page_metrics(rows)
+        body_size,leading,body_font=page_metrics(rows, doc_body=doc_body)
         main=[r['x'] for r in rows if len(r['t'])>40 and not (r.get('heading') or r.get('endnote'))
               and r.get('font')==body_font and abs(r.get('text_size',r['s'])-body_size)<.4]
         body_left=min(main,default=0)

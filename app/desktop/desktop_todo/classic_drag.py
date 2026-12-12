@@ -24,6 +24,7 @@ class CardDrag:
         self._last_global = None
         self._scroll_speed = 0
         self.host.dragging_task = True
+        self.host.content.update()
         for row in self.host.cards:
             row.motion.stop()
             row.click_timer.stop()

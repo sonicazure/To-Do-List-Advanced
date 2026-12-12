@@ -11,7 +11,7 @@ def _app_version():
             return str(data['version'])
     except (OSError, ValueError):
         pass
-    return '2.2.0'
+    return '2.3.4'
 
 
 def main():

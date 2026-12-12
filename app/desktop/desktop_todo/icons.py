@@ -23,18 +23,31 @@ def _draw_vector_icon(painter, name, w, h, ink, width):
         painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
 
     if name == 'translate':
-        painter.drawRoundedRect(QRectF(1.5, 2, 13, 12), 1.5, 1.5)
-        line(4, 5, 9, 5); line(6.5, 3.5, 6.5, 5)
-        line(5, 5, 9, 10); line(9, 5, 4, 10)
-        line(10, 8, 12.5, 12); line(10, 12, 12.5, 8)
+        # Balanced 文 / A at toolbar sizes, with no enclosing square.
+        line(1, 4, 9.2, 4)
+        line(5.1, 1.8, 5.1, 4)
+        path = QPainterPath(QPointF(7.6, 4.2))
+        path.cubicTo(7, 7.5, 4.5, 10.1, 1.2, 11.6)
+        path.moveTo(2.8, 6)
+        path.cubicTo(3.7, 8, 5.4, 9.6, 7.3, 10.5)
+        painter.drawPath(path)
+        line(8.1, 14.1, 11.5, 6.1)
+        line(11.5, 6.1, 14.9, 14.1)
+        line(9.3, 11.5, 13.6, 11.5)
     elif name in ('eye', 'eye_off'):
         path = QPainterPath()
         if name == 'eye':
             path.moveTo(1, 8); path.cubicTo(4, 2, 12, 2, 15, 8); path.cubicTo(12, 14, 4, 14, 1, 8)
             painter.drawPath(path); painter.drawEllipse(QPointF(8, 8), 2, 2)
         else:
-            path.moveTo(2, 6); path.cubicTo(5, 11, 11, 11, 14, 6)
-            painter.drawPath(path); line(4, 9, 3, 11); line(12, 9, 13, 11); line(2, 2, 14, 14)
+            path.moveTo(6.3, 3.9)
+            path.cubicTo(10, 2.9, 13.2, 5, 15, 8)
+            path.quadTo(14.5, 9.2, 13, 10.5)
+            path.moveTo(10.9, 11.8)
+            path.cubicTo(7.2, 13.4, 3.2, 11.8, 1, 8)
+            path.quadTo(1.9, 6, 4.4, 4.4)
+            painter.drawPath(path)
+            line(2, 2, 14, 14)
     elif name == 'folder':
         painter.drawRoundedRect(QRectF(1.5, 5, 13, 8), 1, 1)
         line(1.5, 5, 1.5, 3); line(1.5, 3, 6, 3); line(6, 3, 8, 5)
@@ -68,8 +81,8 @@ def _draw_vector_icon(painter, name, w, h, ink, width):
         line(3, 10, 10, 3); line(10, 3, 13, 6); line(13, 6, 6, 13)
         line(6, 13, 2, 14); line(2, 14, 3, 10); line(9, 4, 12, 7)
     elif name == "settings":
-        for y, x in ((4, 6), (8, 11), (12, 5)):
-            line(2, y, x - 2, y); line(x + 2, y, 14, y)
+        for y, x in ((5, 6), (11, 10)):
+            line(1.5, y, x - 2, y); line(x + 2, y, 14.5, y)
             painter.drawEllipse(QRectF(x - 1.8, y - 1.8, 3.6, 3.6))
     elif name == "sort":
         line(4, 3, 4, 13); line(1.5, 10.5, 4, 13); line(4, 13, 6.5, 10.5)

@@ -45,14 +45,23 @@ def folio(value):
     return all(bool(v and re.fullmatch(ROMAN,v,re.I)) for v in re.split('[-–—]',value))
 
 
-def locator(text):
+def locator(text, *, max_page=None):
     text=text.translate(dict.fromkeys(map(ord,'\u200b\u2060\ufeff')))
     text=re.sub(r'⟦([^⟧]+)⟧',r' \1 ',text)
     text=re.sub(r'\s+',' ',text).strip()
     if re.fullmatch(r'(?i)appendix\s+[A-Z]',text):return text,''
     match=TAIL.fullmatch(text.strip())
     if match and folio(match[2]) and re.search(r'[^\W\d_]',match[1]):
-        return match[1].rstrip(' .·…⋯,\t'),match[2]
+        page_val = match[2]
+        has_leaders = bool(re.search(r'[.·…⋯]{2,}\s*'+re.escape(page_val)+r'\s*$', text.strip()))
+        if page_val.isdigit():
+            pnum = int(page_val)
+            # 标题末尾逗号紧跟的 4 位历史年份（如 'funeral, 1746'、'Two thermolamps, 1802'）不是目录页码
+            if not has_leaders and 1400 <= pnum <= 2099 and re.search(r',\s*'+re.escape(page_val)+r'\s*$', text.strip()):
+                return text.strip(), ''
+            if max_page is not None and pnum > max(max_page + 40, 450):
+                return text.strip(), ''
+        return match[1].rstrip(' .·…⋯,\t'),page_val
     return text.strip(),''
 
 
@@ -126,52 +135,55 @@ def person(text):
     return not PART.match(text) and not re.search(r'(?i)\b(?:college|library|bibliotheca|museum|foundation)\b',text) and person_name(text)
 
 
-def parse_toc(rows,*,figures=False,continued=False,columns=None):
+def parse_toc(rows,*,figures=False,continued=False,columns=None,max_page=None):
     units=[]
+    is_ocr_like = any(r.get('ocr') or r.get('ocr_layer') for r in rows)
+    author_size_ratio = .86 if is_ocr_like else .96
     for lines in toc_lines(rows) if columns is None else columns:
         pending=None;current=None
         # Numbered chapter rows determine the main indentation, independently on each page.
-        numbered=[r for r in lines if numbered_title(locator(r['t'])[0])]
+        numbered=[r for r in lines if numbered_title(locator(r['t'], max_page=max_page)[0])]
         chapter_x=median(r['x'] for r in numbered) if numbered else min((r['x'] for r in lines),default=0)
         sizes=[r['s'] for r in numbered]
         chapter_size=median(sizes) if sizes else 0
         for row in lines:
             text=row['t'].strip()
             if TOC_HEADING.fullmatch(text) or LIST_HEADING.fullmatch(text):continue
-            title,page=locator(text)
+            title,page=locator(text, max_page=max_page)
             if PART.match(title):
                 current={'kind':'toc_entry','title':title,'number':'','page':page,'level':0,'entry_type':'part'}
                 units.append(current);pending=None;continue
             number='';numbered=numbered_title(title)
-            if numbered and not (pending and row['s']<pending['_size']*.96 and person(title)):
+            if numbered and not (not figures and pending and row['s']<pending['_size']*author_size_ratio and person(title)):
                 prefix,number,title=numbered.groups()
                 if prefix:number=prefix+' '+number
             if page:
                 author=''
-                # Explicit author credits are never mixed into title/page columns.
-                credit=re.match(r'(?is)^(.*?)\s+(?:[—–]|/|\bby\b)\s+(.+)$',title)
-                if credit and person(credit[2]):title,author=credit[1],credit[2]
+                # Explicit author credits are never mixed into title/page columns (disabled for figure lists).
+                if not figures:
+                    credit=re.match(r'(?is)^(.*?)\s+(?:[—–]|/|\bby\b)\s+(.+)$',title)
+                    if credit and person(credit[2]):title,author=credit[1],credit[2]
                 if pending:
                     credit_text=(pending.get('author','')+' '+title).strip()
-                    if pending['title'] and row['s']<pending['_size']*.96 and (
+                    if not figures and pending['title'] and row['s']<pending['_size']*author_size_ratio and (
                             pending.get('author') or person(title)):
                         author=credit_text;title=pending['title'];number=pending.get('number','')
                     else:title=(pending['title']+' '+title).strip();number=pending.get('number','') or number
                     level=pending['level'];pending=None
                 elif figures:level=0
-                elif number or re.fullmatch(r'(?i)(?:references|bibliography|index|preface|foreword|prologue|epilogue|acknowledg(?:e)?ments?|list of figures|list of tables|参考文献|索引|前言|致谢)',title):level=1
-                elif chapter_size and row['s']<chapter_size*.94 and row['x']>chapter_x+9:level=2
+                elif number or re.fullmatch(r'(?i)(?:references|select bibliography|bibliography|index(?:\s+of\s+\w+)?|preface|foreword|prologue|epilogue|acknowledg(?:e)?ments?|list of figures|list of tables|参考文献|索引|前言|致谢)',title):level=1
+                elif (chapter_size and row['s']<chapter_size*.94 and row['x']>chapter_x+9) or (not numbered and row['x']>chapter_x+10):level=2
                 else:level=1
                 current={'kind':'toc_entry','title':title,'number':number,'page':page,'level':level,'entry_type':'item',
                          '_size':row['s'],'_x':row['x']}
                 if author:current['author']=author
                 units.append(current)
-            elif pending and row['s']<pending['_size']*.96 and (person(text) or CREDIT_CONNECTOR.search(text)):
+            elif not figures and pending and row['s']<pending['_size']*author_size_ratio and (person(text) or CREDIT_CONNECTOR.search(text)):
                 pending['author']=(pending.get('author','')+' '+text).strip()
             elif current and current.get('entry_type')=='part' and len(text)<180:
                 current['subtitle']=(current.get('subtitle','')+' '+text).strip()
                 current=None
-            elif current and person(text) and row['s']<current.get('_size',0)*.96:
+            elif not figures and current and person(text) and row['s']<current.get('_size',0)*author_size_ratio:
                 current['author']=(current.get('author','')+' '+text).strip()
             elif re.fullmatch(r'(?i)(?:appendix\s+[A-Z\d]+|epilogue|appendices|附录[一二三四五六七八九十A-Z\d]*)',text):
                 appendix=bool(re.match(r'(?i)^appendix\s+|^附录',text))
@@ -196,7 +208,7 @@ def literal(text):
 
 def poor_legacy_front(page,text):
     """只对有旧 OCR 字体的高度乱码前置页请求本地重扫。"""
-    if not any('invisibleocr' in f[3].casefold() for f in page.get_fonts()):return False
+    if not any(('invisibleocr' in f[3].casefold() or 'glyphless' in f[3].casefold()) for f in page.get_fonts()):return False
     tokens=text.split()
     if len(tokens)<15:return False
     broken=sum(bool(re.search(r'[A-Za-z][^\w’\x27-][A-Za-z]|[a-z][A-Z][a-z]',t))
@@ -204,18 +216,18 @@ def poor_legacy_front(page,text):
     return broken/len(tokens)>.43
 
 
-def reconcile_toc(native,scanned):
-    """保留原生目录条目与页码，用同位置 OCR 补回粘词空格和漏掉的章号。"""
+def reconcile_toc(native,scanned,*,prefer_scanned_page=False,max_page=None):
+    """保留原生目录条目与页码，用同位置 OCR 补回粘词空格、漏扫页码和漏掉的章号。"""
     left=[r for col in toc_lines(native) for r in col];right=[r for col in toc_lines(scanned) for r in col];used=set();out=[]
     for row in left:
         choices=[(SequenceMatcher(None,key(row['t']),key(other['t'])).ratio(),i,other)
-                 for i,other in enumerate(right) if i not in used and abs(row['y']-other['y'])<max(row['s'],other['s'])*1.1]
+                 for i,other in enumerate(right) if i not in used and abs(row['y']-other['y'])<max(row['s'],other['s'])*1.2]
         score,i,other=max(choices,default=(0,-1,None),key=lambda v:v[0])
         value=dict(row)
-        if score>=.78:
+        if score>=.72:
             used.add(i)
             if literal(row['t']) or ISBN.fullmatch(row['t']):out.append(value);continue
-            old_title,old_page=locator(row['t']);new_title,new_page=locator(other['t'])
+            old_title,old_page=locator(row['t'], max_page=max_page);new_title,new_page=locator(other['t'], max_page=max_page)
             if old_page and not new_page:
                 if old_page.isdigit():
                     new_title=re.sub(re.escape(old_page)+r'$','',new_title).rstrip()
@@ -234,10 +246,12 @@ def reconcile_toc(native,scanned):
             if new_title.startswith(('（','(')) and not old_title.startswith(('（','(')):
                 new_title=new_title.lstrip('（( ')
             if '©' in old_title and '©' not in new_title:new_title='©'+new_title
-            if len(new_title.split())<.72*len(old_title.split()):new_title=restore_spacing(old_title,new_title)
+            if len(new_title.split()) < len(old_title.split()):
+                new_title=restore_spacing(old_title,new_title)
             leading=re.match(r'^[.·…⋯ ]{2,}',old_title)
             if leading:new_title=leading[0]+new_title.lstrip(' .·…⋯')
-            value['t']=(prefix+' ' if prefix else '')+new_title+(' '+old_page if old_page else ' '+new_page if new_page else '')
+            chosen_page = (new_page or old_page) if prefer_scanned_page else (old_page or new_page)
+            value['t']=(prefix+' ' if prefix else '')+new_title+(' '+chosen_page if chosen_page else '')
             value['x']=min(row['x'],other['x'])
         out.append(value)
     return out
@@ -309,7 +323,7 @@ def _is_substantive_prose_page(rows):
     return long_lines >= 5
 
 
-def find_contents(inspected):
+def find_contents(inspected, *, max_page=None):
     """Use the same column and locator rules to recognize and parse the contents."""
     tables = {}
     active = None
@@ -322,22 +336,26 @@ def find_contents(inspected):
                     heading = cand
                     break
         kind = ('figures' if LIST_HEADING.fullmatch(heading) else 'toc') if heading else active
+        lines = [r for column in toc_lines(rows) for r in column] if (kind or index < 20) else []
         if not kind and index < 20:
-            lines = [r for column in toc_lines(rows) for r in column]
-            located = [r for r in lines if locator(r['t'])[1]]
+            located = [r for r in lines if locator(r['t'], max_page=max_page)[1]]
             dotted = sum(1 for r in located if re.search(r'[.·…⋯]{3,}|\.\s+\.\s+\.', r['t']))
             prose_lines = sum(1 for r in lines if len(r['t']) > 110 and not re.search(r'[.·…⋯]{3,}|\.\s+\.\s+\.', r['t']))
             if len(located) >= 6 and (dotted >= 4 or prose_lines <= 1):
                 kind = 'toc'
-        count = sum(bool(locator(r['t'])[1]) for column in toc_lines(rows) for r in column) if kind else 0
-        active = kind if count >= (3 if heading else 4) else None
+        count = sum(bool(locator(r['t'], max_page=max_page)[1]) for r in lines) if kind else 0
+        non_head = [r for r in lines if not (TOC_HEADING.fullmatch(_collapse_spaced_label(r['t'])) or LIST_HEADING.fullmatch(_collapse_spaced_label(r['t'])))]
+        prose_cnt = sum(1 for r in non_head if len(r['t']) > 105)
+        # 扫描书旧隐藏文字层常漏掉整列右侧页码，但页面顶部明确标有 Contents / Illustrations 且满页短目录行
+        unpaged_explicit_toc = bool(heading and len(non_head) >= 5 and prose_cnt <= 1)
+        active = kind if (count >= (3 if heading else 4) or unpaged_explicit_toc) else None
         if active:
             tables[index] = (active, heading)
     return tables
 
 
-def book_title_match(rows, entry):
-    """Match a contents title against consecutive lines in the opening header."""
+def book_title_match(rows, entry, *, anywhere=False):
+    """Match a contents title against consecutive lines in the opening header (or in-page section break)."""
     title=key(' '.join((entry['title'],entry.get('subtitle',''))))
     number=key(entry.get('number',''))
     keys={title}
@@ -345,24 +363,25 @@ def book_title_match(rows, entry):
         keys.update((number+title,'chapter'+number+title))
         if (short:=re.search(r'\d+$',number)):
             keys.add(short[0]+title)
+    y_max = .88 if anywhere else .31
     for start,row in enumerate(rows):
-        if not .07*row['ph']<=row['y']<.31*row['ph']:continue
+        if not .07*row['ph']<=row['y']<y_max*row['ph']:continue
         text=''
         for end in range(start,min(start+4,len(rows))):
             line=rows[end]
-            if line['y']>=.31*line['ph'] or (end>start and line['y']-rows[end-1]['y']>65):break
+            if line['y']>=y_max*line['ph'] or (end>start and line['y']-rows[end-1]['y']>65):break
             text+=key(line['t'])
             if text in keys:return start,end+1
             if not any(value.startswith(text) for value in keys):break
     return None
 
 
-def aligned_book_contents(inspected, tables):
+def aligned_book_contents(inspected, tables, *, max_page=None):
     """Confirm the relation between printed locators and PDF page indices."""
     from collections import Counter
     from document_policy import ACK, FRONT
 
-    entries = [entry for i,(kind,_) in tables.items() if kind=='toc' for entry in parse_toc(inspected[i])
+    entries = [entry for i,(kind,_) in tables.items() if kind=='toc' for entry in parse_toc(inspected[i], max_page=max_page)
                if entry['page'].isdigit() and not (ACK.fullmatch(entry['title']) or FRONT.fullmatch(entry['title']))]
     matches = set()
     for index, rows in inspected.items():
@@ -380,7 +399,7 @@ def aligned_book_contents(inspected, tables):
 
 
 def apply_book_title(rows, entry):
-    match=book_title_match(rows,entry)
+    match=book_title_match(rows,entry,anywhere=entry.get('level',1)>=2)
     if not match:
         return False
     start,end=match
@@ -426,12 +445,57 @@ def prepare_book_pages(path,pages,page_indices=None):
                 rows=ordinary[index]
             inspected[index]=rows
 
-        tables=find_contents(inspected)
+        max_page = len(doc)
+        tables=find_contents(inspected, max_page=max_page)
+        # 在对齐正文起点前，先对漏扫右侧页码或含劣质隐藏 OCR 层的目录页进行本地 RapidOCR 补扫
+        rescanned={}
+        for i in sorted(tables):
+            rows=inspected[i]
+            page=doc[i]
+            content=' '.join(r['t'] for r in rows)
+            lines=[r for col in toc_lines(rows) for r in col if not (TOC_HEADING.fullmatch(_collapse_spaced_label(r['t'])) or LIST_HEADING.fullmatch(_collapse_spaced_label(r['t'])))]
+            paged_cnt=sum(bool(locator(r['t'], max_page=max_page)[1]) for r in lines)
+            has_legacy_ocr=any(('invisibleocr' in f[3].casefold() or 'glyphless' in f[3].casefold()) for f in page.get_fonts())
+            if poor_legacy_front(page,content):
+                rescanned[i]='replace'
+            elif page.get_images() and lines and (paged_cnt < max(3, .45 * len(lines)) or (has_legacy_ocr and paged_cnt < .65 * len(lines))):
+                rescanned[i]='merge_pages'
+            elif page.get_images() and len(re.findall(r'\b[a-z]+[A-Z][a-z]+|\bof[A-Z]',content))>=2:
+                rescanned[i]='merge'
+        if rescanned:
+            fresh,_,_=ocr_pages(Path(path),list(rescanned))
+            for i,rows in zip(rescanned,fresh):
+                if rows:
+                    if rescanned[i]=='replace':
+                        inspected[i]=rows
+                    elif rescanned[i]=='merge_pages':
+                        reconciled=reconcile_toc(inspected[i],rows,prefer_scanned_page=True,max_page=max_page)
+                        rec_lines=[r for col in toc_lines(reconciled) for r in col]
+                        fresh_lines=[r for col in toc_lines(rows) for r in col]
+                        rec_paged=sum(bool(locator(r['t'], max_page=max_page)[1]) for r in rec_lines)
+                        fresh_paged=sum(bool(locator(r['t'], max_page=max_page)[1]) for r in fresh_lines)
+                        inspected[i]=reconciled if rec_paged >= max(3, int(fresh_paged * .8)) else rows
+                    else:
+                        inspected[i]=reconcile_toc(inspected[i],rows,max_page=max_page)
+            # 目录首尾页补扫后再确认一次连续跨页插图目录（如 Page 10 补扫出页码后接续无表头的 Page 11-12）
+            tables=find_contents(inspected, max_page=max_page)
+
         explicit_chapters=(hints|{i for i,rows in inspected.items()
             if any(CHAPTER_ONE.match(r['t'].strip()) and r['y']<.35*r['ph'] for r in rows)})-tables.keys()
         has_publication=bool(publication or publication_pages(inspected.values(),inspected.keys()))
-        aligned=aligned_book_contents(inspected,tables) if tables else {}
-        confirmed=[i for i,entry in aligned.items() if i in inspected and book_title_match(inspected[i],entry)]
+        # 若前 64 页仅包含第 1 章，按已识别目录页码定向补检后续章首页以确认精确页码偏移
+        if tables:
+            toc_pages = [
+                int(e['page']) for ti, (tk, _) in tables.items() if tk == 'toc'
+                for e in parse_toc(inspected[ti], max_page=max_page)
+                if e['page'].isdigit() and e.get('level', 1) <= 1
+            ]
+            for tp in toc_pages[:8]:
+                for cand_idx in range(max(0, tp - 1), min(len(doc), tp + 36)):
+                    if cand_idx not in inspected:
+                        inspected[cand_idx] = ordinary.get(cand_idx) if cand_idx in ordinary else native_page_rows(doc[cand_idx], cand_idx)
+        aligned=aligned_book_contents(inspected,tables,max_page=max_page) if tables else {}
+        confirmed=[i for i,entry in aligned.items() if i in inspected and book_title_match(inspected[i],entry,anywhere=entry.get('level',1)>=2)]
         opening=(min((*confirmed,*explicit_chapters),default=None) if tables or has_publication and len(doc)>=20 else None)
         special={i:[] for i in publication}
         first_table=min(tables) if tables else None
@@ -450,21 +514,15 @@ def prepare_book_pages(path,pages,page_indices=None):
                 apply_book_title(rows,aligned[i])
 
         table_pages=[i for i in selected if i in tables]
-        rescanned={}
         recovered=0
-        for i in table_pages:
-            rows=inspected[i]
-            page=doc[i]
-            content=' '.join(r['t'] for r in rows)
-            if poor_legacy_front(page,content):
-                rescanned[i]='replace'
-            elif page.get_images() and len(re.findall(r'\b[a-z]+[A-Z][a-z]+|\bof[A-Z]',content))>=2:
-                rescanned[i]='merge'
-        if rescanned:
-            fresh,_,_=ocr_pages(Path(path),rescanned)
-            for i,rows in zip(rescanned,fresh):
+        late_rescanned=[i for i in table_pages if i not in rescanned and doc[i].get_images()
+                        and any(('invisibleocr' in f[3].casefold() or 'glyphless' in f[3].casefold()) for f in doc[i].get_fonts())]
+        if late_rescanned:
+            fresh,_,_=ocr_pages(Path(path),late_rescanned)
+            for i,rows in zip(late_rescanned,fresh):
                 if rows:
-                    inspected[i]=reconcile_toc(inspected[i],rows) if rescanned[i]=='merge' else rows
+                    inspected[i]=reconcile_toc(inspected[i],rows,prefer_scanned_page=True,max_page=max_page)
+                    rescanned[i]='merge_pages'
 
         for i in table_pages:
             kind,heading=tables[i]
@@ -476,7 +534,7 @@ def prepare_book_pages(path,pages,page_indices=None):
             heading=heading or ('Contents' if kind=='toc' else 'List of Figures')
             heading=re.sub(r'(?i)^(?:[ivxlcdm]+|\d+)\s+|\s+[ivxlcdm\d]+$','',heading)
             units=[] if i-1 in table_pages and tables[i-1][0]==kind else [{'kind':'toc_heading','text':heading}]
-            units+=parse_toc(inspected[i],figures=kind=='figures',columns=columns)
+            units+=parse_toc(inspected[i],figures=kind=='figures',columns=columns,max_page=max_page)
             special[i]=units
 
     excluded=sum(not units for units in special.values())

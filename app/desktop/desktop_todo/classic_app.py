@@ -17,7 +17,7 @@ from .model import atomic_json, read_json, DataError
 from .classic_store import ClassicStore
 from .classic_drag import CardDrag
 from .classic_data import prepare_classic_data
-from .classic_widgets import (ClassicCard, ClassicIcon, AlphaNotice, native_font, rgba, text_button_style,
+from .classic_widgets import (ClassicCard, TaskListSurface, ClassicIcon, AlphaNotice, ProgressLine, native_font, rgba, text_button_style,
                               classic_title_font, classic_title_left)
 from .classic_dialogs import ClassicAddDialog, ClassicSettings, place, cached_font_families
 from .qt_guard import QtDesktopGuard
@@ -25,8 +25,8 @@ from .picture_board import PictureBoard
 from .workspace_tabs import WorkspaceTabs, RAIL_WIDTH
 from .workspace_motion import WorkspaceMotion, RevealSurface
 from .motion_engine import SmoothAnimation, is_any_animation_running
-from .classic_metrics import (HEADER_HEIGHT, TITLE_SIZE, CARD_PADDING_Y, CARD_GAP,
-    LIST_TOP, CHROME_HEIGHT, COLLAPSED_HEIGHT, MIN_HEIGHT, SIDE_MARGIN, MIN_WIDTH,BOTTOM_MARGIN,FOOTER_HEIGHT,
+from .classic_metrics import (HEADER_HEIGHT, WINDOW_RADIUS, CARD_PADDING_Y, CARD_GAP,
+    LIST_TOP, CHROME_HEIGHT, COLLAPSED_HEIGHT, MIN_HEIGHT, SIDE_MARGIN, MIN_WIDTH,BOTTOM_MARGIN,FOOTER_HEIGHT,FOOTER_GAP,
     TRANSLATION_HEADER_HEIGHT,TRANSLATION_PANEL_HEIGHT,TODO_SCROLLBAR_WIDTH)
 
 
@@ -85,7 +85,7 @@ class _AsyncConfigWriter:
 
 class ClassicWindow(QWidget):
     closed = Signal()
-    VERSION = '2.2.0'
+    VERSION = '2.3.4'
 
     def __init__(self, directory, testing=False):
         super().__init__()
@@ -169,11 +169,11 @@ class ClassicWindow(QWidget):
         self.notice_timer.timeout.connect(self.fade_notice_out)
         self.buttons = {}
         for name, label, callback in [('translate', '翻译文档', self.open_translation_settings), ('plus', '新建待办', self.open_add), ('settings', '设置', self.open_settings), ('close', '关闭', self.close)]:
-            button = ClassicIcon(name, label, self)
+            button = ClassicIcon(name, label, self, compact=True)
             button.setToolTip(label if name == 'translate' else '')
             button.clicked.connect(callback)
             self.buttons[name] = button
-        self.translation_eye = ClassicIcon('eye','隐藏翻译区域',self)
+        self.translation_eye = ClassicIcon('eye','隐藏翻译区域',self, compact=True)
         self.translation_eye.setToolTip('')
         self.translation_eye.clicked.connect(self.open_translation)
         self.body = QWidget(self)
@@ -188,7 +188,7 @@ class ClassicWindow(QWidget):
         todo_bar.rangeChanged.connect(lambda minimum,maximum:todo_bar.setEnabled(maximum>minimum))
         self.todo_scroll.setStyleSheet('background:transparent;border:none;')
         self.todo_scroll.viewport().setAutoFillBackground(False)
-        self.content = QWidget()
+        self.content = TaskListSurface(self)
         self.todo_scroll.setWidget(self.content)
         self.content.setMouseTracking(True)
         self.content.setStyleSheet('background:transparent;')
@@ -201,7 +201,7 @@ class ClassicWindow(QWidget):
         self.reveal_surface = RevealSurface(self.body)
         self.todo_footer = QWidget(self)
         self.todo_footer.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.footer_line = QFrame(self.todo_footer)
+        self.progress_line = ProgressLine(self)
         self.progress_label = QLabel(self.todo_footer)
         self.progress_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.progress_timer = QTimer(self)
@@ -299,38 +299,39 @@ class ClassicWindow(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setClipRegion(event.region())
-        # 水平/垂直像素对齐的背景填充与边框关闭 AA，走 Qt SIMD 极速通道且线条更锐利
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         vis_h = self._visual_height if self._visual_height is not None else self.height()
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
         p.fillRect(event.rect(), QColor(0, 0, 0, 0))
         body_w = self.width() - RAIL_WIDTH
-        body_rect = QRect(RAIL_WIDTH, 0, body_w, vis_h)
-        p.fillRect(body_rect, rgba(self.theme['bg'], max(1 / 255, self.opacity / 100)))
-        if event.rect().top() < HEADER_HEIGHT + 2:
-            p.fillRect(QRect(RAIL_WIDTH, 0, body_w, HEADER_HEIGHT), rgba(self.theme['header'], max(1 / 255, self.opacity / 100)))
+        body_rect = QRectF(RAIL_WIDTH, 0, body_w, vis_h)
+        p.setPen(Qt.NoPen)
+        p.setBrush(rgba(self.theme['bg'], max(1 / 255, self.opacity / 100)))
+        p.drawRoundedRect(body_rect, WINDOW_RADIUS, WINDOW_RADIUS)
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-        if event.rect().top() <= HEADER_HEIGHT + 1:
-            p.setPen(QPen(rgba(self.theme['border'], self.opacity / 100), 1))
-            p.drawLine(RAIL_WIDTH, HEADER_HEIGHT, self.width() - 1, HEADER_HEIGHT)
-        frame_alpha = max(0.14, (self.opacity / 100) * 0.72) if self.opacity > 0 else 0.14
-        p.setPen(QPen(rgba(self.theme['border'], frame_alpha), 1))
+        p.setPen(QPen(rgba(self.theme['fg'], .12), 1))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRect(RAIL_WIDTH, 0, body_w - 1, vis_h - 1)
+        p.drawRoundedRect(body_rect.adjusted(.5, .5, -.5, -.5), WINDOW_RADIUS - .5, WINDOW_RADIUS - .5)
         if event.rect().top() < HEADER_HEIGHT:
-            p.setFont(classic_title_font())
+            font = classic_title_font()
+            font.setPointSizeF(font.pointSizeF() + 3)
+            title_width = self.buttons['plus'].x() - RAIL_WIDTH - SIDE_MARGIN - 14
+            # The fallback serifs have wider capitals than Bodoni at minimum width.
+            advance = QFontMetrics(font).horizontalAdvance('To-Do List')
+            if 0 < title_width < advance:
+                font.setPointSizeF(font.pointSizeF() * title_width / advance)
+            p.setFont(font)
             p.setPen(QColor(self.theme['header_fg']))
-            title_left = RAIL_WIDTH + SIDE_MARGIN + classic_title_left('To-Do List')
-            p.drawText(QRectF(title_left, 0, self.width() - title_left - 132, HEADER_HEIGHT), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, 'To-Do List')
-        if not self.collapsed and event.rect().bottom() >= vis_h - 16:
-            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            grip_alpha = 0.85 if (self._grip_hover or (self._resize_origin and 'b' in self._resize_origin[0])) else 0.28
-            grip_color = self.theme['accent'] if (self._grip_hover or (self._resize_origin and 'rb' == self._resize_origin[0])) else self.theme['sub']
-            p.setPen(QPen(rgba(grip_color, grip_alpha), 1.25, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            title_left = RAIL_WIDTH + SIDE_MARGIN + classic_title_left('To-Do List', font)
+            title_width = self.buttons['plus'].x() - title_left - 3
+            p.drawText(QRectF(title_left, 1, title_width, HEADER_HEIGHT), Qt.AlignLeft | Qt.AlignVCenter, 'To-Do List')
+        if (not self.collapsed and event.rect().bottom() >= vis_h - 16
+                and (self._grip_hover or (self._resize_origin and self._resize_origin[0] == 'rb'))):
+            p.setPen(QPen(rgba(self.theme['ring'], .9), 1.25, Qt.SolidLine, Qt.RoundCap))
             w, h = float(self.width()), float(vis_h)
-            p.drawLine(QPointF(w - 9.5, h - 3.0), QPointF(w - 3.0, h - 9.5))
-            p.drawLine(QPointF(w - 5.5, h - 3.0), QPointF(w - 3.0, h - 5.5))
+            p.drawLine(QPointF(w - 12, h - 5), QPointF(w - 5, h - 12))
+            p.drawLine(QPointF(w - 8, h - 5), QPointF(w - 5, h - 8))
 
     def slot_height(self):
         check = max(16, round((self.font_size+10)*.75))
@@ -417,6 +418,7 @@ class ClassicWindow(QWidget):
                     card.setGeometry(0, y, width, height)
                     y += height+CARD_GAP
                 self.task_height = max(0, y-CARD_GAP)
+                self.content.set_rows(visual_cards)
                 self._card_layout_key=layout_key
                 self.position_widgets()
             self.content.setMinimumHeight(max(self.minimum_todo_height(), self.task_height))
@@ -444,8 +446,9 @@ class ClassicWindow(QWidget):
         revealing = self.translation_animation.state() == QAbstractAnimation.Running
         vis_h = self._visual_height if self._visual_height is not None else self.height()
         if not revealing or getattr(self, '_header_width', None) != self.width():
-            for name, offset in [('close', 6), ('translate', 39), ('settings', 72), ('plus', 105)]:
-                self.buttons[name].move(self.width() - offset - 24, (HEADER_HEIGHT - 24) // 2)
+            step = min(30, max(25, (self.width() - RAIL_WIDTH - 174) // 3))
+            for index, name in enumerate(('close', 'translate', 'settings', 'plus')):
+                self.buttons[name].move(self.width() - 34 - index * step, (HEADER_HEIGHT - 24) // 2)
             self._header_width = self.width()
         reveal = self._translation_reveal
         footer_height = round(FOOTER_HEIGHT * (1 - reveal))
@@ -537,15 +540,16 @@ class ClassicWindow(QWidget):
             self.workspace_tabs.setVisible(show_tabs)
             if show_tabs:
                 self.workspace_tabs.raise_()
-        # 收起态底部栏延伸至窗口底边框内沿（vis_h - 1），使“当日已完成”严格垂直居中于分隔线与页面底边之间
-        footer_box_h = max(0, footer_height + round((BOTTOM_MARGIN - 1) * (1 - reveal))) if footer_height > 0 else 0
-        footer_top = vis_h - BOTTOM_MARGIN - footer_height
+        # Keep the footer controls aligned as the workspace slides into view.
+        footer_gap = round(FOOTER_GAP * (1 - reveal))
+        footer_box_h = max(0, footer_height - footer_gap + round((BOTTOM_MARGIN - 1) * (1 - reveal))) if footer_height > 0 else 0
+        footer_top = vis_h - BOTTOM_MARGIN - footer_height + footer_gap
         footer_rect = QRect(RAIL_WIDTH + SIDE_MARGIN, footer_top, body_w, footer_box_h)
         if self.todo_footer.geometry() != footer_rect:
             self.todo_footer.setGeometry(footer_rect)
         if not revealing:
-            self.footer_line.setGeometry(0, 0, self.todo_footer.width(), 1)
-            self.progress_label.setGeometry(6, 1, max(0, self.todo_footer.width() - 6 - 24 - 8), max(0, footer_box_h - 1))
+            self.progress_line.setGeometry(10, 0, self.todo_footer.width() - 20, 2)
+            self.progress_label.setGeometry(10, 1, max(0, self.todo_footer.width() - 10 - 36), max(0, footer_box_h - 1))
             self.fit_progress_text()
         show_footer = not self.collapsed and footer_height > 0
         if self.todo_footer.isHidden() == show_footer:
@@ -558,10 +562,11 @@ class ClassicWindow(QWidget):
             self.translation_eye.setVisible(not self.collapsed)
         # 严格锚定在待办区与下方区域的交界处（LIST_TOP + todo_height），绝不窜进上方待办卡片区域
         eye_h = self.translation_eye.height()
-        closed_y = LIST_TOP + todo_height + 1 + (FOOTER_HEIGHT + BOTTOM_MARGIN - 2 - eye_h) / 2.0
-        open_y = LIST_TOP + todo_height + (TRANSLATION_HEADER_HEIGHT - eye_h) / 2.0
+        closed_y = (LIST_TOP + todo_height + FOOTER_GAP
+                    + (FOOTER_HEIGHT - FOOTER_GAP + BOTTOM_MARGIN - 1 - eye_h) / 2.0)
+        open_y = LIST_TOP + todo_height + (1.0 + TRANSLATION_HEADER_HEIGHT + 6.0 - eye_h) / 2.0
         eye_y = round(closed_y * (1.0 - reveal) + open_y * reveal)
-        self.translation_eye.move(self.width() - SIDE_MARGIN - 24, eye_y)
+        self.translation_eye.move(self.width() - SIDE_MARGIN - 28, eye_y)
         if not revealing:
             self.translation_eye.raise_()
             self.position_empty_hint()
@@ -599,7 +604,8 @@ class ClassicWindow(QWidget):
 
     def refresh_progress(self):
         completed,pending=self.store.daily_summary()
-        text=f'当日已完成 {completed} / 待办 {pending}'
+        text=f'今日完成 {completed} / 待办 {pending}'
+        self.progress_line.set_counts(completed, pending)
         self.picture_board.set_progress(completed,pending)
         if self.progress_label.text()!=text:
             self.progress_label.setText(text)
@@ -607,8 +613,6 @@ class ClassicWindow(QWidget):
         style_key=(self.theme['sub'],self.theme['border'])
         if style_key!=getattr(self,'_progress_style_key',None):
             self.progress_label.setStyleSheet(f"background:transparent;color:{self.theme['sub']};")
-            color=QColor(self.theme['border'])
-            self.footer_line.setStyleSheet(f'background:rgba({color.red()},{color.green()},{color.blue()},100);border:none;')
             self._progress_style_key=style_key
         self.fit_progress_text()
         if not getattr(self,'_closing',False) and not self.progress_timer.isActive():
@@ -659,7 +663,7 @@ class ClassicWindow(QWidget):
         if scroll_key != getattr(self, '_scroll_style_key', None):
             self.todo_scroll.setStyleSheet(f"""QScrollArea {{background:transparent;border:none;}}
                 QScrollBar:vertical {{background:transparent;width:{TODO_SCROLLBAR_WIDTH}px;margin:2px 0;}}
-                QScrollBar::handle:vertical {{background:{t['border']};min-height:24px;border-radius:3px;}}
+                QScrollBar::handle:vertical {{background:{t['border']};min-height:24px;border-radius:2px;}}
                 QScrollBar::handle:vertical:hover {{background:{t['accent']};}}
                 QScrollBar::handle:vertical:disabled {{background:transparent;}}
                 QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {{height:0;border:none;}}

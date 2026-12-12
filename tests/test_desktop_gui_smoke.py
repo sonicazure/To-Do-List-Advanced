@@ -64,6 +64,279 @@ class TestDesktopGuiSmoke(unittest.TestCase):
             self.app.processEvents()
             time.sleep(0.01)
 
+    def test_row_rules_scale_and_recede(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ClassicStore(tmp)
+            for text in ("《读书》", "写笔记", "完成作业"):
+                store.save(text)
+            win = ClassicWindow(directory=tmp, testing=True)
+            try:
+                win.show()
+                self._pump(40)
+                a, b, c = win.cards
+
+                def marks(row, x=78):
+                    image = win.grab().toImage()
+                    d = image.devicePixelRatio()
+                    edge = row.mapTo(win, QPoint(x, row.height()))
+                    xx = round(edge.x() * d)
+                    start = round(edge.y() * d)
+                    bg = image.pixelColor(round((edge.x() - x + 5) * d), start)
+                    return sum(image.pixelColor(xx, y) != bg
+                               for y in range(start, round((edge.y()+2)*d)))
+
+                for theme in ("暗色", "亮色"):
+                    win.set_setting("theme_name", theme)
+                    for card in win.cards:
+                        card._hover_anim.stop()
+                        card._set_hover_t(0)
+                    rule_px = max(1, round(win.devicePixelRatioF()))
+                    self.assertEqual(marks(a), rule_px)
+                    self.assertEqual(marks(a, 16), 0)
+                    self.assertEqual(marks(a, a.width()-10), 0)
+                    b._set_hover_t(1)
+                    self.assertEqual((marks(a), marks(b)), (0, 0))
+                    b._set_hover_t(0)
+                    self.assertEqual((marks(a), marks(b)), (rule_px, rule_px))
+                    win.opacity = 40
+                    self.assertEqual(marks(a), 0)
+                    win.opacity = 100
+            finally:
+                win.close()
+
+    def test_delete_target_separate_from_text(self):
+        from PySide6.QtGui import QMouseEvent
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ClassicStore(tmp)
+            tid = store.save("【写作】整理笔记和参考文献" * 3)
+            store.save("下一条")
+            win = ClassicWindow(directory=tmp, testing=True)
+            try:
+                win.show()
+                self._pump(40)
+                card = win.cards[0]
+                for width in (277, 312, 390):
+                    win.resize(width, win.height())
+                    self._pump(20)
+                    rect = card.delete_rect()
+                    self.assertEqual(rect.width(), 22)
+                    self.assertEqual(rect.center().y(), card.height()/2)
+                    self.assertGreaterEqual(rect.left(), card.text_left + card.doc.textWidth())
+                    self.assertGreater(rect.center().y(), card.circle_rect().center().y())
+                def click(start, end):
+                    for event, point in ((QEvent.MouseButtonPress, start), (QEvent.MouseButtonRelease, end)):
+                        mouse = QMouseEvent(event, point, card.mapToGlobal(point), Qt.LeftButton,
+                                            Qt.LeftButton if event == QEvent.MouseButtonPress else Qt.NoButton,
+                                            Qt.NoModifier)
+                        QApplication.sendEvent(card, mouse)
+                card._hover_anim.stop()
+                card._set_hover_t(0)
+                click(rect.center(), rect.center())
+                self.assertEqual(len(win.cards), 2)
+                self.assertFalse(card.click_timer.isActive())
+                card._set_hover_t(1)
+                edge = QPointF(rect.left(), rect.center().y())
+                click(edge - QPointF(1, 0), edge + QPointF(1, 0))
+                click(edge + QPointF(1, 0), edge - QPointF(1, 0))
+                self.assertFalse(card.click_timer.isActive())
+                self.assertEqual(len(win.cards), 2)
+                click(rect.center(), rect.center())
+                self.assertEqual(len(win.cards), 1)
+                win.undo()
+                self.assertEqual(win.cards[0].task['id'], tid)
+            finally:
+                win.close()
+
+    def test_editorial_wrap_spacing_and_inline_edit(self):
+        from desktop_todo.classic_metrics import CARD_GAP, CARD_PADDING_Y
+
+        def line_positions(doc):
+            doc.size()
+            layout = doc.begin().layout()
+            result = []
+            for index in range(layout.lineCount()):
+                line = layout.lineAt(index)
+                end = line.textStart() + line.textLength()
+                result.append((end, line.cursorToX(end)[0]))
+            return result
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ClassicStore(tmp)
+            text = ("本周计划 Internationalization should stay readable "
+                    + "中英混排测试Qt排版" * 3 + "结束\n第二段")
+            store.save(text)
+            store.save("独立条目")
+            win = ClassicWindow(directory=tmp, testing=True)
+            try:
+                win.show()
+                for width in (277, 312, 390):
+                    win.resize(width, win.height())
+                    self._pump(30)
+                    card, short = win.cards
+                    lines = line_positions(card.doc)
+                    self.assertGreater(len(lines), 1)
+                    self.assertEqual(card.doc.defaultTextOption().alignment(), Qt.AlignLeft)
+                    layout = card.doc.begin().layout()
+                    self.assertTrue(any(layout.lineAt(i).horizontalAdvance() < layout.lineAt(i).width() - 1
+                                        for i in range(layout.lineCount() - 1)))
+                    self.assertLess(line_positions(short.doc)[0][1], short.doc.textWidth())
+                    self.assertEqual(2 * CARD_PADDING_Y + CARD_GAP, 18)
+                    # QTextBlockFormat includes leading below the last line. Only ink
+                    # and interline spacing belong to the row content height.
+                    ink_height = short.doc.size().height() - short.leading
+                    self.assertGreaterEqual(short.height() - ink_height, 2 * CARD_PADDING_Y)
+                    layout = card.doc.begin().layout()
+                    first = layout.lineAt(0)
+                    second = layout.lineAt(1)
+                    self.assertGreaterEqual(second.y() - first.y(), first.height() + 2)
+                    self.assertEqual(short.y() - card.height(), CARD_GAP)
+                    height = card.height()
+                    card.start_edit()
+                    self._pump(30)
+                    self.assertEqual(card.editor.toPlainText(), text)
+                    self.assertEqual(line_positions(card.editor.document()), lines)
+                    self.assertEqual(card.height(), height)
+                    card.finish_edit(cancel=True)
+            finally:
+                win.close()
+                self._pump(50)
+
+    def test_typesetting_preserves_plain_text_and_typing_history(self):
+        from PySide6.QtGui import QKeyEvent, QTextCursor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            text = "【计划】Qt 中文 mixed case / two words，第二段。🌙"
+            store = ClassicStore(tmp)
+            tid = store.save(text)
+            win = ClassicWindow(directory=tmp, testing=True)
+            try:
+                win.show()
+                self._pump(30)
+                card = win.cards[0]
+                self.assertEqual(card.doc.toPlainText(), text)
+                self.assertGreaterEqual(card.text_left, card.circle_rect().right())
+                title_h = card.height()
+                card.start_edit()
+                editor = card.editor
+                self.assertFalse(editor.acceptRichText())
+                self.assertEqual(editor.toPlainText(), text)
+                self.assertFalse(editor.document().isUndoAvailable())
+                self.assertEqual(title_h, card.height())
+                editor.moveCursor(QTextCursor.End)
+                editor.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Return, Qt.ShiftModifier))
+                editor.insertPlainText("新行")
+                self._pump(20)
+                self.assertGreater(card.height(), title_h)
+                self.assertEqual(editor.toPlainText(), text + "\n新行")
+                editor.undo()
+                editor.undo()
+                self._pump(20)
+                self.assertEqual(editor.toPlainText(), text)
+                self.assertEqual(card.height(), title_h)
+                editor.insertPlainText("📘")
+                card.finish_edit()
+                self.assertEqual(win.store.task(tid)['text'], text + "📘")
+                self.assertEqual(win.cards[0].doc.toPlainText(), text + "📘")
+            finally:
+                win.close()
+                self._pump(40)
+
+    def test_task_typography_is_stable_on_repeated_reflow(self):
+        from desktop_todo.task_typography import prepare_task_document, layout_task
+        from PySide6.QtGui import QTextDocument, QFont
+
+        doc = QTextDocument()
+        for text in ("反复调整宽度时中文段落的基线和换行应当完全一致。" * 3,
+                     "The notebook contains multiple lines of English words.",
+                     "👩‍💻 记录《笔记》中的例子，另存一份。\n人工换行保留",
+                     "数字 12345\t保留制表符和空格", "https://example.org/" + "abc" * 42):
+            prepare_task_document(doc, QFont("Microsoft YaHei UI", 12), text)
+            def measure(width):
+                layout_task(doc, width)
+                result = []
+                b = doc.begin()
+                while b.isValid():
+                    layout = b.layout()
+                    for i in range(layout.lineCount()):
+                        line = layout.lineAt(i)
+                        self.assertLessEqual(line.horizontalAdvance(), line.width() + 1)
+                        result.append((line.textStart(), line.textLength(), line.horizontalAdvance()))
+                    b = b.next()
+                return result
+            first = measure(230)
+            measure(192)
+            measure(333)
+            self.assertEqual(measure(230), first)
+            self.assertEqual(doc.toPlainText(), text)
+            self.assertFalse(doc.isUndoAvailable())
+
+    def test_long_task_clips_and_returns_to_regular_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = " ".join(["中英混排测试。Preserve spaces in quoted text."] * 210)
+            store = ClassicStore(tmp)
+            store.save(sample)
+            win = ClassicWindow(directory=tmp, testing=True)
+            try:
+                win.show()
+                self._pump(40)
+                card = win.cards[0]
+                self.assertGreater(card.height() * card.devicePixelRatioF(), 4096)
+                self.assertEqual(card.doc.defaultTextOption().alignment(), Qt.AlignLeft)
+                bar = win.todo_scroll.verticalScrollBar()
+                for value in (0, bar.maximum() // 2, bar.maximum()):
+                    bar.setValue(value)
+                    self._pump(20)
+                    self.assertFalse(win.grab().isNull())
+                    self.assertIsNone(card._text_pixmap)
+                bar.setValue(0)
+                card.start_edit()
+                card.editor.selectAll()
+                card.editor.insertPlainText("短文 Qt 12")
+                self._pump(20)
+                self.assertEqual(card.editor.document().defaultTextOption().alignment(), Qt.AlignLeft)
+                self.assertLess(card.height(), 70)
+                card.finish_edit(cancel=True)
+                self.assertEqual(card.doc.toPlainText(), sample)
+            finally:
+                win.close()
+                self._pump(40)
+
+    def test_editorial_sheet_alpha_and_progress(self):
+        from desktop_todo.workspace_tabs import RAIL_WIDTH
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ClassicStore(tmp)
+            store.save("第一条")
+            store.toggle(store.save("第二条"))
+            win = ClassicWindow(directory=tmp, testing=True)
+            try:
+                win.show()
+                self._pump(50)
+                self.assertEqual(win.progress_label.text(), "今日完成 1 / 待办 1")
+                self.assertEqual(win.progress_line.fraction, .5)
+                for theme in ("亮色", "暗色"):
+                    win.set_setting("theme_name", theme)
+                    card = win.cards[0]
+                    card._hover_anim.stop()
+                    for opacity in (100, 60):
+                        win.opacity = opacity
+                        win.update_alpha_surfaces()
+                        for hover, fade in ((0., 1.), (1., 1.), (1., .4), (0., 0.)):
+                            card._set_hover_t(hover)
+                            card.set_card_opacity(fade)
+                            img = win.grab().toImage()
+                            scale = img.devicePixelRatio()
+                            origin = card.mapTo(win, QPoint())
+                            self.assertEqual(img.pixelColor(round(RAIL_WIDTH * scale), 0).alpha(), 0)
+                            for x in (0, 1, card.width() - 1):
+                                for y in (0, 1, card.height() - 1, card.height()):
+                                    pixel = img.pixelColor(round((origin.x() + x) * scale),
+                                                           round((origin.y() + y) * scale))
+                                    self.assertGreaterEqual(pixel.alpha(), round(255 * opacity / 100) - 1)
+            finally:
+                win.close()
+                self._pump(50)
+
     def test_timer_host_single_reusable_timer(self):
         w = QWidget()
         host = TimerHost(w)
@@ -589,7 +862,7 @@ class TestDesktopGuiSmoke(unittest.TestCase):
                 self._pump(60)
 
     def test_eye_trajectory_tabs_sync_and_compact_bottom_padding(self):
-        from desktop_todo.classic_metrics import BOTTOM_MARGIN, FOOTER_HEIGHT, LIST_TOP
+        from desktop_todo.classic_metrics import BOTTOM_MARGIN, FOOTER_GAP, LIST_TOP
 
         with tempfile.TemporaryDirectory() as tmp:
             store = ClassicStore(tmp)
@@ -602,6 +875,12 @@ class TestDesktopGuiSmoke(unittest.TestCase):
                 # 1. 收起态底部居中于分隔线与窗口底边框内沿之间；展开态上下等距（6px == 7-1）
                 self.assertEqual(BOTTOM_MARGIN, 7)
                 self.assertEqual(win.todo_footer.y() + win.todo_footer.height(), win.height() - 1)
+                scroll_bottom = win.todo_scroll.mapTo(win, QPoint(0, win.todo_scroll.height())).y()
+                self.assertEqual(win.todo_footer.y() - scroll_bottom, FOOTER_GAP)
+                last = win.cards[-1]
+                win.todo_scroll.verticalScrollBar().setValue(win.todo_scroll.verticalScrollBar().maximum())
+                last_bottom = last.mapTo(win, QPoint(0, last.height())).y()
+                self.assertGreaterEqual(win.todo_footer.y() - last_bottom, FOOTER_GAP)
 
                 # 2. 展开与收起全程记录小眼睛与侧边栏轨迹
                 eye_ys = []
@@ -666,8 +945,66 @@ class TestDesktopGuiSmoke(unittest.TestCase):
                 for ey, tb in eye_ys:
                     self.assertGreaterEqual(ey, tb)
                 ys_only = [ey for ey, _ in eye_ys]
-                self.assertLessEqual(max(ys_only) - min(ys_only), 4)
+                # The closed footer now sits below the extra list-to-footer gap.
+                self.assertLessEqual(max(ys_only) - min(ys_only), 4 + FOOTER_GAP)
                 self.assertEqual(tab_overhangs, [])
+            finally:
+                win.close()
+                self._pump(100)
+
+    def test_editorial_slider_unclipped_circle_and_large_font_dialog_metrics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            win = ClassicWindow(directory=tmp, testing=True)
+            try:
+                win.font_size = 14
+                win.theme_name = "暗色"
+                win.opacity = 70
+                win.rebuild()
+                win.show()
+                self._pump(60)
+
+                settings = ClassicSettings(win)
+                settings.show()
+                self._pump(40)
+
+                slider = settings.opacity
+                self.assertGreaterEqual(slider.height(), 22)
+                for val in (0, 70, 100):
+                    slider.setValue(val)
+                    self._pump(20)
+                    pm = QPixmap(slider.size())
+                    pm.fill(Qt.GlobalColor.transparent)
+                    slider.render(pm)
+                    img = pm.toImage()
+                    # 上下左右最外圈 1px 边界必须保持完全透明，确保圆形滑块在任何位置均零边缘裁切
+                    for x in range(img.width()):
+                        self.assertEqual(img.pixelColor(x, 0).alpha(), 0)
+                        self.assertEqual(img.pixelColor(x, img.height() - 1).alpha(), 0)
+                    for y in range(img.height()):
+                        self.assertEqual(img.pixelColor(0, y).alpha(), 0)
+                        self.assertEqual(img.pixelColor(img.width() - 1, y).alpha(), 0)
+
+                # 14pt 下字号刻度尺外框与右侧“加粗”按钮高度严格一致
+                size_track = settings.size_buttons[14].parentWidget()
+                self.assertEqual(size_track.height(), settings.bold.height())
+                settings.close_immediately()
+
+                # 展开功能区后，验证 File Translator / Image Board 标题与小眼睛光学中线对齐且无顶部贴线
+                win.open_translation()
+                self._pump(320)
+                eye_center_in_panel = (win.translation_eye.y() + win.translation_eye.height() / 2.0) - (win.body.y() + win.picture_board.y())
+                from desktop_todo.classic_metrics import TRANSLATION_HEADER_HEIGHT
+                expected_center = (1.0 + TRANSLATION_HEADER_HEIGHT + 6.0) / 2.0
+                self.assertLessEqual(abs(eye_center_in_panel - expected_center), 1.0)
+                self.assertGreaterEqual(TRANSLATION_HEADER_HEIGHT, 34)
+
+                win.ensure_translation()
+                from desktop_todo.translation_widgets import TranslationSettings
+                ts = TranslationSettings(win, win.translation_panel)
+                ts.show()
+                self._pump(40)
+                self.assertGreaterEqual(win.translation_panel.model_card.height(), 48)
+                ts.close_immediately()
             finally:
                 win.close()
                 self._pump(100)

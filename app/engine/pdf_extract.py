@@ -366,6 +366,106 @@ def merge_detached_markers(recs):
     return sorted((r for i,r in enumerate(result) if i not in removed), key=lambda r:(r['y'],r['x']))
 
 
+_COMMON_SHORT_WORDS = {
+    'the', 'and', 'for', 'with', 'from', 'into', 'onto', 'upon', 'over', 'under',
+    'lamp', 'fire', 'gas', 'light', 'night', 'life', 'shop', 'room', 'stage', 'street',
+    'index', 'part', 'book', 'act', 'art', 'war', 'new', 'old', 'one', 'two', 'six', 'ten',
+    'all', 'not', 'but', 'who', 'was', 'are', 'his', 'her', 'its', 'our', 'out', 'see', 'end',
+    'age', 'era', 'sun', 'air', 'oil', 'wax', 'man', 'men', 'day', 'way', 'law', 'use', 'eye',
+    'vol', 'edn', 'ist', '2nd', '3rd', '4th', 'ibid', 'idem', 'chap', 'fig', 'nos', 'yet', 'may', 'can',
+}
+_VALID_TINY_TOKENS = {
+    'a', 'i', 'in', 'of', 'on', 'to', 'at', 'by', 'or', 'as', 'is', 'it', 'an', 'be', 'we', 'he',
+    'no', 'so', 'up', 'do', 'my', 'me', 'us', 'go', 'if', 'de', 'la', 'le', 'du', 'et', 'au', 'en',
+    'un', 'im', 'zu', 'am', 'pp', 'p', 'st', 'mr', 'dr', 'ms', 'ed', 'tr', 'cf', 'eg', 'ie', 'vs',
+}
+
+
+def has_hidden_ocr_font(page) -> bool:
+    return any(('glyphless' in font[3].lower() or 'invisibleocr' in font[3].lower())
+               for font in page.get_fonts())
+
+
+def _is_clean_ocr_word(word: str) -> bool:
+    cl = word.strip(".,;:!?\"'‘’“”()[]—–-")
+    if not cl:
+        return False
+    if re.fullmatch(r'(?:1[4-9]\d{2}|20\d{2})[a-z]?|\d{1,4}(?:[-–—]\d{1,4})?n{0,2}', cl):
+        return True
+    if re.fullmatch(r'(?:[A-Z]\.){1,3}', word.strip(',;:()[]')):
+        return True
+    if len(cl) >= 4 and re.fullmatch(r"[A-Za-zÀ-ÖØ-öø-ÿ]+(?:[-'’][A-Za-zÀ-ÖØ-öø-ÿ]+)*", cl):
+        if re.search(r'[a-z][A-Z]', cl) and not cl.startswith(('Mc', 'Mac', 'De', 'Le', 'La', 'St')):
+            return False
+        if re.search(r'(.)\1{3,}', cl, re.I) or len(cl) >= 24:
+            return False
+        return True
+    if cl.lower() in _COMMON_SHORT_WORDS:
+        return True
+    if any('\u4e00' <= ch <= '\u9fff' for ch in cl):
+        return True
+    return False
+
+
+def filter_ocr_layer_rows(rows: list) -> list:
+    """清除扫描件隐藏 OCR 文字层（GlyphLessFont / InvisibleOCR）在铜版画线条与背透空白页上脑补的伪字噪点。"""
+    if not rows:
+        return []
+    alpha_good = [
+        r for r in rows
+        if 8.5 <= r['s'] <= 36.0
+        and sum(1 for w in r['t'].split() if _is_clean_ocr_word(w) and any(c.isalpha() for c in w)) >= 2
+    ]
+    if not alpha_good:
+        titles = [
+            r for r in rows if 11.5 <= r['s'] <= 44.0
+            and re.fullmatch(r"[A-Za-zÀ-ÖØ-öø-ÿ\u4e00-\u9fff][A-Za-zÀ-ÖØ-öø-ÿ\u4e00-\u9fff\s:—–,'’-]{1,64}", r['t'].strip())
+            and any(_is_clean_ocr_word(w) and any(c.isalpha() for c in w) for w in r['t'].split())
+            and all(len(w) >= 2 or w.lower() in {'a', 'i'} for w in r['t'].split())
+        ]
+        if titles and len(rows) <= 4:
+            return titles
+        return []
+    prose_sizes = [r.get('text_size', r['s']) for r in alpha_good if len(r['t']) >= 25]
+    ref_s = median(prose_sizes) if prose_sizes else median(r['s'] for r in alpha_good)
+    kept = []
+    for r in rows:
+        t = r['t'].strip()
+        s = r['s']
+        if not t:
+            continue
+        if re.fullmatch(r'\d{1,4}', t):
+            kept.append(r)
+            continue
+        if s < min(8.2, 0.54 * ref_s):
+            continue
+        if s > max(36.0, 2.35 * ref_s) and sum(1 for w in t.split() if _is_clean_ocr_word(w) and any(c.isalpha() for c in w)) < 2:
+            continue
+        words = t.split()
+        clean_cnt = sum(_is_clean_ocr_word(w) for w in words)
+        alpha_clean_cnt = sum(1 for w in words if _is_clean_ocr_word(w) and any(c.isalpha() for c in w))
+        noise_syms = len(re.findall(r'[=+<>|\\*%®«»©]', t))
+        short_frags = sum(
+            1 for w in words
+            if not _is_clean_ocr_word(w)
+            and len(re.sub(r'[^A-Za-zÀ-ÖØ-öø-ÿ]', '', w)) <= 3
+            and w.lower().strip(".,;:!?\"'‘’“”()[]—–-") not in _VALID_TINY_TOKENS
+        )
+        if alpha_clean_cnt == 0 and len(t) <= 45:
+            # 保留正常字号的页码、罗马数字、章节号或括号年份/页码收尾行（如 '137).'、'1891)'、'(1940).'）
+            if not (
+                re.fullmatch(r'(?i)[ivxlcdm]+[.)]?|\*\s*\*\s*\*', t)
+                or (s >= 0.60 * ref_s and re.search(r'\d', t) and re.fullmatch(r"[\d\s.,;:()\[\]‘’“”\"'—–-]+", t))
+            ):
+                continue
+        if noise_syms >= 1 and alpha_clean_cnt <= 1 and short_frags >= 1 and len(t) <= 55 and not re.match(r"^\s*(?:\*|\d+\.|©\s*\d{4})\s*", t):
+            continue
+        if len(words) >= 3 and short_frags / len(words) >= 0.55 and alpha_clean_cnt <= 1:
+            continue
+        kept.append(r)
+    return kept
+
+
 def extract_pages(pdf: Path, page_indices=None,ocr_language=None):
     """所有 PDF 统一保留坐标；只读取选中页，混合扫描件逐页判断 OCR。"""
     import pymupdf
@@ -376,20 +476,26 @@ def extract_pages(pdf: Path, page_indices=None,ocr_language=None):
         for i in selected:
             check()
             p = doc[i]
+            is_hidden_ocr = has_hidden_ocr_font(p)
             native = native_page_rows(p, i)
+            if is_hidden_ocr and p.get_images():
+                from pdf_layout import merge_fragments
+                native = filter_ocr_layer_rows(merge_fragments(native))
             txt = '\n'.join(r['t'] for r in native)
             from pdf_content import caption_only_page
             figure = caption_only_page(p, native)
-            if not figure and (damaged_text_layer(txt) or (len(txt.strip()) < 80 and p.get_images())):
+            if not figure and not is_hidden_ocr and (damaged_text_layer(txt) or (len(txt.strip()) < 80 and p.get_images())):
+                scanned.append(i)
+            elif not figure and is_hidden_ocr and damaged_text_layer(txt):
                 scanned.append(i)
             else:
                 pages[i] = annotate_footnote_rules(p,native)
                 if figure:
                     for row in pages[i]:row['caption']=True
-                if any('glyphless' in font[3].lower() for font in p.get_fonts()):
+                if is_hidden_ocr:
                     hidden.append(i)
                 for row in pages[i]:
-                    row['ocr_layer'] = i in hidden
+                    row['ocr_layer'] = is_hidden_ocr
     if scanned:
         recs, _, _ = ocr_pages(pdf, scanned,language=ocr_language) if ocr_language else ocr_pages(pdf, scanned)
         pages.update(zip(scanned, recs))

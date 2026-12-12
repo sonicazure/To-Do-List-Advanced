@@ -12,6 +12,7 @@ NOTICE = re.compile(
 FOLIO = re.compile(r'(?:\d{1,4}|[ivxlcdm]{1,8})[.]?', re.I)
 FOLIO_LABEL = re.compile(r'(?:\d{1,4}\s+[A-Z][^.!?;:]{1,80}|[A-Z][^.!?;:]{1,80}\s{2,}\d{1,4})$')
 RUNNING_HEAD = re.compile(r'(?:\d{1,4}\s+[^\d.!?;:]{3,80}|[^\d.!?;:]{3,80}\s+\d{1,4})$')
+SIGNATURE_MARK = re.compile(r'^[A-Z]{1,5}(?:\.[A-Z]{1,3})?\s*[-–—]\s*[A-Z0-9*]{1,4}$')
 
 
 def _side(row):
@@ -74,10 +75,13 @@ def remove_running_margins(pages):
     of the full book. Equal-size repeated body lines alone are insufficient.
     """
     groups={}
+    page_bodies=[]
     for rows in pages:
         body_rows=[r for r in rows if len(r['t'])>30 and r.get('footnote_top') is None
                    and .09*r['ph']<r['y']<.85*r['ph'] and not _vertical(r)]
-        body=median(r.get('text_size',r['s']) for r in body_rows) if body_rows else 12
+        sizes=sorted(r.get('text_size',r['s']) for r in body_rows)
+        body=median(sizes[len(sizes)//2:]) if sizes else 12
+        page_bodies.append(body)
         for r in rows:
             top=r['y']<.085*r['ph'];bottom=r['y']>.935*r['ph']
             if not (top or bottom) or r.get('heading') or _vertical(r):continue
@@ -92,12 +96,59 @@ def remove_running_margins(pages):
             if len(key)<5:continue
             groups.setdefault((top,key),[]).append(r)
     removed=set()
-    for values in groups.values():
+    confirmed={}
+    for gkey, values in groups.items():
         if len({r['p'] for r in values})<2:continue
+        valid_peers=[]
         for r in values:
-            peers=[v for v in values if abs(v['y']/v['ph']-r['y']/r['ph'])<=.012
-                   and abs(v.get('text_size',v['s'])-r.get('text_size',r['s']))<=1.5]
-            if len({v['p'] for v in peers})>=2:removed.add(id(r))
+            peers=[v for v in values if abs(v['y']/v['ph']-r['y']/r['ph'])<=.014
+                   and abs(v.get('text_size',v['s'])-r.get('text_size',r['s']))<=1.8]
+            if len({v['p'] for v in peers})>=2:
+                removed.add(id(r))
+                valid_peers.append(r)
+        if valid_peers:
+            confirmed[gkey]=(
+                median(r['y']/r['ph'] for r in valid_peers),
+                median(r.get('text_size',r['s']) for r in valid_peers),
+            )
+    # 二次传播：同一套已确认的跨页页眉，即使某页旁边的页码漏扫或被 OCR 误识为短字母（如 12 -> 're'），也连同同行伪页码一并移除
+    for rows, body in zip(pages, page_bodies):
+        if not rows:
+            continue
+        for r in rows:
+            top=r['y']<.085*r['ph'];bottom=r['y']>.935*r['ph']
+            if not (top or bottom) or r.get('heading') or _vertical(r):
+                continue
+            key=re.sub(r'[^a-z\u3400-\u9fff]','',r['t'].strip().casefold())
+            if (top, key) in confirmed:
+                med_y, med_s = confirmed[(top, key)]
+                if abs(r['y']/r['ph'] - med_y) <= .018 and abs(r.get('text_size', r['s']) - med_s) <= 2.2:
+                    removed.add(id(r))
+            if id(r) in removed:
+                pw = r.get('pw', 0)
+                for v in rows:
+                    if v is r or id(v) in removed:
+                        continue
+                    vt = v['t'].strip()
+                    at_corner = (not pw) or v['x'] < .20 * pw or v.get('x1', v['x']) > .80 * pw
+                    if len(vt) <= 4 and at_corner and abs(v['y'] - r['y']) < max(r['s'], v['s']):
+                        removed.add(id(v))
+        # 单页续页顶栏页眉（如 '224   Select Bibliography'）：极顶部与页码同基线且与正文明显隔离
+        ordered = sorted((r for r in rows if id(r) not in removed and not _vertical(r)), key=lambda r: (r['y'], r['x']))
+        if len(ordered) >= 3 and ordered[0]['y'] < .065 * ordered[0]['ph']:
+            first = ordered[0]
+            band = [r for r in ordered if abs(r['y'] - first['y']) < .75 * max(r['s'], first['s'])]
+            rest = ordered[len(band):]
+            pw = first.get('pw', 0)
+            has_corner_folio = any(
+                FOLIO.fullmatch(v['t'].strip())
+                and ((not pw) or v['x'] < .20 * pw or v.get('x1', v['x']) > .80 * pw)
+                for v in band
+            )
+            if (1 < len(band) <= 3 and has_corner_folio and rest
+                    and rest[0]['y'] - max(v['y'] for v in band) > 2.0 * body
+                    and sum(len(v['t'].strip()) for v in band) <= 95):
+                removed.update(id(v) for v in band)
     return [[r for r in rows if id(r) not in removed] for rows in pages]
 
 
@@ -108,9 +159,9 @@ def clean_margins(pages):
         counts.update({r['t'].strip().casefold() for r in rows if _side(r) and _vertical(r)})
     result = []
     for rows in pages:
-        sizes = [r.get('text_size', r['s']) for r in rows
-                 if len(r['t']) > 35 and not _vertical(r) and r['y'] < .9*r['ph']]
-        body = median(sizes) if sizes else 12
+        sizes = sorted(r.get('text_size', r['s']) for r in rows
+                       if len(r['t']) > 35 and not _vertical(r) and r['y'] < .9*r['ph'])
+        body = median(sizes[len(sizes)//2:]) if sizes else 12
         kept = []
         for row in rows:
             text = row['t'].strip()
@@ -125,17 +176,19 @@ def clean_margins(pages):
                 continue
             kept.append(row)
         # Native PDFs often extract "176" and "Crate" as separate, widely spaced spans.
-        # Only an isolated lowest baseline containing a bare folio qualifies.
-        bottom = [r for r in kept if r['y'] > .94*r['ph']]
+        # Only an isolated lowest baseline containing a bare folio or gather signature mark qualifies.
+        bottom = [r for r in kept if r['y'] > .92*r['ph']]
         removed = {id(r) for r in top_folio_band(kept,body)}
         for folio in bottom:
-            if not FOLIO.fullmatch(folio['t'].strip()):
+            ft = folio['t'].strip()
+            is_sig = bool(SIGNATURE_MARK.fullmatch(ft))
+            if not ((folio['y'] > .94*folio['ph'] and FOLIO.fullmatch(ft)) or is_sig):
                 continue
             band = [r for r in bottom if abs(r['y']-folio['y']) < .7*max(r['s'], folio['s'])]
             above = [r for r in kept if r['y'] < min(v['y'] for v in band)-body]
-            isolated = not above or min(v['y'] for v in band)-max(v['y'] for v in above) > 1.6*body
+            isolated = not above or min(v['y'] for v in band)-max(v['y'] for v in above) > (1.4*body if is_sig else 1.6*body)
             short = sum(len(r['t']) for r in band) < 140 and sum(len(r['t'].split()) for r in band) <= 12
-            small = all(r['s'] <= body for r in band)
+            small = all(r['s'] <= (0.88 * body if is_sig else body) for r in band)
             if isolated and short and small:
                 removed.update(id(r) for r in band)
         # The original text layer can deliver a folio and running head as one line.

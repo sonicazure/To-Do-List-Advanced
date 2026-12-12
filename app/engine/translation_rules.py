@@ -105,18 +105,26 @@ def translatable(block: str) -> bool:
     return len(foreign_letters(prose_text(s))) >= 2
 
 
+INDEX_HEADING_RE = re.compile(
+    r'(?i)^(?:(?:general|author|name|person|persons|subject|place|topical|work|title)\s+)?'
+    r'index(?:\s+of\s+(?:persons|names|subjects|places|authors|terms|works|titles|topics))?$'
+    r'|^(?:总|综合|人名|著者|作者|主题|地名|事项|篇名|作品)?索引$'
+)
+
+
 def index_mask(blocks):
     """索引中的词条与定位符完整保留；索引说明文字仍正常翻译。"""
     from reference_rules import SECTION_BREAK,heading_text
     active=False;level=6;result=[]
     for block in blocks:
         first=block.splitlines()[0] if block else ''
-        title=heading_text(first)
+        title=heading_text(first).strip()
         heading=re.match(r'^\s*(#{1,6})\s+',first)
+        is_idx_head = bool(INDEX_HEADING_RE.fullmatch(title))
         if block==SECTION_BREAK:active=False
-        if heading and len(heading[1])<=level and title.casefold() not in ('index','name index','subject index','索引','人名索引','主题索引'):
+        if heading and len(heading[1])<=level and not is_idx_head:
             active=False
-        if title.casefold() in ('index','name index','subject index','索引','人名索引','主题索引'):
+        if is_idx_head:
             active=True;level=len(heading[1]) if heading else 6;result.append(False);continue
         linked=MARKDOWN_LINK_RE.sub(lambda m:m['label'],block)
         linked=' '.join(re.sub(r'<a\b[^>]*></a>','',linked).split())
@@ -200,9 +208,26 @@ def restore_translation_links(text,tokens):
 
 
 SOURCE_QUOTATION = re.compile(r'“[^“”]+”|«[^«»]+»|"[^"]+"|「[^「」]+」|『[^『』]+』')
-TRANSLATED_QUOTATION = re.compile(SOURCE_QUOTATION.pattern+r'|《[^《》]+》|〈[^〈〉]+〉')
+_ZH_DOUBLE_QUOTATION = re.compile(r'“[^“”]+”|«[^«»]+»|"[^"]+"|「[^「」]+」')
+_ZH_SINGLE_QUOTATION = re.compile(r'‘[^‘’]+’|『[^『』]+』')
+_ZH_TITLE_QUOTATION = re.compile(r'《[^《》]+》|〈[^〈〉]+〉')
+
+
+def _count_translated_quotations(text: str) -> int:
+    """分层独立统计双引号、嵌套弯单引号与书名号，避免外层双引号在 findall 中吞没内层单引号与书名号。"""
+    return (
+        len(_ZH_DOUBLE_QUOTATION.findall(text))
+        + len(_ZH_SINGLE_QUOTATION.findall(text))
+        + len(_ZH_TITLE_QUOTATION.findall(text))
+    )
 EDITORIAL_INSERTION = re.compile(r'\[[^\[\]]*[^\W\d_][^\[\]]*\]|［[^［］]+］|〔[^〔〕]+〕|【[^【】]+】')
-ABBREV_EXPANSION_RE = re.compile(r'\b[A-Z]{2,}(?:[/-][A-Z]{2,})*\s*\[[^\[\]]*[^\W\d_][^\[\]]*\]')
+ABBREV_EXPANSION_RE = re.compile(r'\b[A-Z]{2,}(?:[/-][A-Z]{2,})*\s*\[[^\[\]]*[^\W\d_][^\[\]]*\]|\[\s*(?i:sic)\.?\s*\]')
+MODEL_REFUSAL_RE = re.compile(
+    r'(?:抱歉|对不起)[，,、\s]*(?:您(?:只)?(?:提供|输入)|这段输入|该输入)|'
+    r'(?:不是|不构成|不包含).{0,16}可(?:翻译|识别)的.{0,12}(?:文本|内容|自然语言)|'
+    r'请(?:提供|把)(?:需要翻译|要翻译|完整的?|有效的?).{0,12}(?:原文|文本)|'
+    r'我无法(?:翻译|完成这条翻译|可靠地翻译)'
+)
 _AUTHOR_PART = r"(?:[A-Z]\.\s*)*[A-ZÀ-ÖØ-Þ][^\W\d_]+(?:[’'-][^\W\d_]+)*"
 _AUTHOR_JOIN = r"(?:\s*[,、]\s*(?:and\s+|&\s+|和\s*|与\s*|以及\s*)?|\s+(?:and|&)\s+|\s*(?:和|与|以及)\s*|\s+)"
 _AUTHOR_LIST = rf"{_AUTHOR_PART}(?:{_AUTHOR_JOIN}{_AUTHOR_PART}){{0,6}}(?:\s+et al\.)?"
@@ -225,7 +250,7 @@ def _strip_retained_foreign_citations(text):
 def validate_prose_layout(source, translation):
     """Check visible quotation boundaries and the end of a complete sentence."""
     source, translation = prose_text(source).strip(), prose_text(translation).strip()
-    if len(TRANSLATED_QUOTATION.findall(translation)) < len(SOURCE_QUOTATION.findall(source)):
+    if _count_translated_quotations(translation) < len(SOURCE_QUOTATION.findall(source)):
         raise ValueError('译文遗漏引文或书名的界定标记，请完整翻译并保留引文边界。')
     required_insertions = EDITORIAL_INSERTION.findall(ABBREV_EXPANSION_RE.sub('', source))
     if len(EDITORIAL_INSERTION.findall(translation)) < len(required_insertions):
@@ -241,12 +266,19 @@ def validate_translation(source, translated):
         return
     if re.search(r'ZXQREF数字QXZ|保留\s*ZXQREF.*占位符|占位符原样', translated):
         raise ValueError('译文混入了系统指令。')
+    if MODEL_REFUSAL_RE.search(translated):
+        raise ValueError('模型返回了拒译套话而非译文，请核对原文片段是否为噪点。')
     original, result = prose_text(source), prose_text(translated)
     if (re.fullmatch(r'(?:[A-Z]{2,10}\.|\([A-Z]{2,10}\)\.?)', original.strip())
             and not HEADING_WORD_RE.match(original)
             and re.sub(r'[^A-Z]', '', original) == re.sub(r'[^A-Z]', '', result)
             and not re.search(r'[a-z]', result)):
         return  # 独立缩写不强制音译；不为整段英文提供豁免。
+    # 纯专有名词+作品名+年份的短题记署名（如 '—LoneLady, *Silvering* (2014)' -> '——LoneLady，《Silvering》（2014）'）
+    if (len(original.strip()) <= 80
+            and re.match(r'^\s*(?:>\s*)?[—–-]{1,3}\s*[A-ZÀ-ÖØ-Þ]', original.strip())
+            and re.search(r'[《》——（）]', result)):
+        return
     result = re.sub(r'^\s*(?:中文译文|中文翻译|翻译结果|译文)\s*[:：]?\s*', '', result)
     latin = len(foreign_letters(original))
     chinese = len(re.findall(r'[\u3400-\u4dbf\u4e00-\u9fff]', result))

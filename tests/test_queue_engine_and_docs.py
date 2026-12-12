@@ -401,6 +401,66 @@ class TestEnginePipelineAndDocs(unittest.TestCase):
             inspected_pdf = run_cli("inspect", str(pdf_path))
             self.assertEqual(inspected_pdf.get("pages"), 2)
 
+    def test_scanned_ocr_layer_cleanup_captions_footnotes_and_validation_rules(self):
+        from pdf_extract import filter_ocr_layer_rows
+        from pdf_content import mark_inpage_captions
+        from pdf_layout import analyze_pages
+        from pdf_structure import assemble_rich, split_body_footnotes
+        from book_frontmatter import locator
+        from translation_rules import index_mask, validate_prose_layout, validate_translation
+
+        # 1. 插图标题末尾历史年份不被误判为目录页码，真实页码正常保留
+        self.assertEqual(locator("Ceremonial light display at Philip V's funeral, 1746", max_page=244),
+                         ("Ceremonial light display at Philip V's funeral, 1746", ""))
+        self.assertEqual(locator("Two thermolamps, 1802 24", max_page=244),
+                         ("Two thermolamps, 1802", "24"))
+
+        # 2. 隐藏 OCR 层噪点清除：过滤版画巨框/微尘伪字，保留正常散文与括号页码收尾行
+        noisy_page = [
+            {"t": "<i", "x": 200, "x1": 450, "y": 490, "s": 96.0, "p": 0, "ph": 1000, "pw": 600},
+            {"t": "ip-", "x": 110, "x1": 114, "y": 152, "s": 2.0, "p": 0, "ph": 1000, "pw": 600},
+            {"t": "= = = S X:", "x": 120, "x1": 210, "y": 310, "s": 13.0, "p": 0, "ph": 1000, "pw": 600},
+            {"t": "The effect of the double air supply was intensified by Argand.", "x": 70, "x1": 560, "y": 530, "s": 16.0, "p": 0, "ph": 1000, "pw": 600},
+            {"t": "137).", "x": 70, "x1": 104, "y": 780, "s": 11.5, "p": 0, "ph": 1000, "pw": 600},
+        ]
+        cleaned = filter_ocr_layer_rows(noisy_page)
+        self.assertEqual([r["t"] for r in cleaned], [
+            "The effect of the double air supply was intensified by Argand.",
+            "137).",
+        ])
+
+        # 3. 图文混排页内图注 + 上标破损的页底小字长脚注：不拉低 body 字号误标标题，也不劈断跨页断词句子
+        p1 = [
+            {"t": "Festive illuminations were a standard part of seventeenth- and", "x": 30, "x1": 520, "y": 780, "s": 16.0, "text_size": 16.0, "p": 0, "ph": 1000, "pw": 600, "ocr_layer": True},
+            {"t": "1. N.S. Knaggs, Adventures in Man's First Plastic (New York, 1947), p. 107.", "x": 40, "x1": 510, "y": 890, "s": 10.5, "text_size": 10.5, "p": 0, "ph": 1000, "pw": 600, "ocr_layer": True},
+        ]
+        p2 = [
+            {"t": "Ceremonial light display", "x": 190, "x1": 350, "y": 400, "s": 12.5, "text_size": 12.5, "p": 1, "ph": 1000, "pw": 600, "ocr_layer": True},
+            {"t": "(Science Museum, London)", "x": 185, "x1": 355, "y": 420, "s": 12.2, "text_size": 12.2, "p": 1, "ph": 1000, "pw": 600, "ocr_layer": True},
+            {"t": "eighteenth-century courtly culture. They were produced by burning", "x": 30, "x1": 520, "y": 490, "s": 16.0, "text_size": 16.0, "p": 1, "ph": 1000, "pw": 600, "ocr_layer": True},
+            {"t": "thousands of individual lights under the ancien regime.", "x": 30, "x1": 490, "y": 512, "s": 16.0, "text_size": 16.0, "p": 1, "ph": 1000, "pw": 600, "ocr_layer": True},
+            {"t": "2. Arthur Lotz, Das Feuerwerk (Leipzig, 1940), p. 66.", "x": 40, "x1": 410, "y": 885, "s": 10.5, "text_size": 10.5, "p": 1, "ph": 1000, "pw": 600, "ocr_layer": True},
+            {"t": "DN—B", "x": 26, "x1": 54, "y": 953, "s": 9.7, "text_size": 9.7, "p": 1, "ph": 1000, "pw": 600, "ocr_layer": True},
+        ]
+        analyzed = analyze_pages([p1, p2])
+        self.assertFalse(any(r.get("heading") for rows in analyzed for r in rows))
+        self.assertFalse(any("DN—B" in r["t"] for rows in analyzed for r in rows))
+        self.assertTrue(any(r.get("caption") for r in analyzed[1]))
+        body_pages, fn_pages = split_body_footnotes(analyzed, do_fn=True)
+        self.assertEqual(sorted(fn_pages.keys()), [0, 1])
+        md, _ = assemble_rich(body_pages, fn_pages)
+        self.assertIn("seventeenth- and eighteenth-century courtly culture.", md)
+
+        # 4. 翻译校验规则：嵌套弯单引号、[sic] 豁免、Index of Persons 保护与拦截模型拒译废话
+        src_quote = "‘In fact, “do not bore the readers” might serve as his “inventor” motto.’"
+        zh_quote = "“事实上，‘不要让读者感到厌倦’或许可以作为他的‘发明家’座右铭。”"
+        validate_prose_layout(src_quote, zh_quote)
+        validate_prose_layout("He held it pendant un temps asser [sic] long.", "他将它持续放置了相当长一段时间。")
+        validate_translation("—LoneLady, *Silvering* (2014)", "——LoneLady，《Silvering》（2014）")
+        with self.assertRaises(ValueError):
+            validate_translation("rw Pi N", "抱歉，您提供的输入“rw Pi N”似乎不是一段可翻译的连贯文本，请提供需要翻译的完整原文。")
+        self.assertEqual(index_mask(["##### Index of Persons", "Edison, T.A., 57, 58, 62-3"]), [False, True])
+
 
 if __name__ == "__main__":
     unittest.main()

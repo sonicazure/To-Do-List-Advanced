@@ -531,7 +531,7 @@ class PictureBoard(QWidget):
 
     def set_progress(self,completed,pending):
         self._progress_values=(completed,pending)
-        self._progress_text=f'当日已完成 {completed} / 待办 {pending}'
+        self._progress_text=f'今日完成 {completed} / 待办 {pending}'
         self.hint.setAccessibleName(self._progress_text);self.fit_progress_text()
 
     def fit_progress_text(self):

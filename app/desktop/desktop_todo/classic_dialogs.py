@@ -145,11 +145,12 @@ def style(host):
             border:none;padding:2px 4px;
         }}
         QPushButton#amberLink:hover {{color:{pal['fg']};}}
-        QSlider::groove:horizontal {{height:3.5px;background:{pal['soft']};border-radius:1.75px;}}
-        QSlider::sub-page:horizontal {{background:{pal['amber']};border-radius:1.75px;}}
+        QSlider {{min-height:22px;background:transparent;}}
+        QSlider::groove:horizontal {{height:4px;margin:9px 0;background:{pal['soft']};border-radius:2px;}}
+        QSlider::sub-page:horizontal {{height:4px;margin:9px 0;background:{pal['amber']};border-radius:2px;}}
         QSlider::handle:horizontal {{
-            width:14px;height:14px;background:#FFFFFF;
-            border:1.8px solid {pal['amber']};margin:-6px 0;border-radius:7px;
+            width:12px;height:12px;background:#FFFFFF;
+            border:2px solid {pal['amber']};margin:-6px 0;border-radius:8px;
         }}
         QSlider::handle:horizontal:hover {{background:{pal['bg']};}}
     """
@@ -873,6 +874,108 @@ class FontFamilyPicker(QComboBox):
         painter.drawLine(QPointF(x, y + 1.5), QPointF(x + 3, y - 1.5))
 
 
+class EditorialSlider(QSlider):
+    """Sub-pixel antialiased horizontal slider: crisp circular handle, zero edge clipping at any DPI."""
+    _PAD = 9.5
+    _GROOVE_H = 3.6
+    _HANDLE_R = 7.1
+
+    def __init__(self, host, orientation=Qt.Orientation.Horizontal, parent=None):
+        super().__init__(orientation, parent)
+        self.host = host
+        self._hovered = False
+        self._dragging = False
+        self.setFixedHeight(22)
+        self.setMouseTracking(True)
+
+    def sizeHint(self):
+        s = super().sizeHint()
+        return QSize(max(84, s.width()), 22)
+
+    def minimumSizeHint(self):
+        return QSize(36, 22)
+
+    def _ratio(self):
+        span = self.maximum() - self.minimum()
+        if span <= 0:
+            return 0.0
+        return max(0.0, min(1.0, (self.value() - self.minimum()) / float(span)))
+
+    def _handle_x(self):
+        avail = max(1.0, self.width() - 2.0 * self._PAD)
+        return self._PAD + avail * self._ratio()
+
+    def _value_at_x(self, x):
+        avail = max(1.0, self.width() - 2.0 * self._PAD)
+        t = max(0.0, min(1.0, (float(x) - self._PAD) / avail))
+        return round(self.minimum() + t * (self.maximum() - self.minimum()))
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self.setSliderDown(True)
+            self.setValue(self._value_at_x(event.position().x()))
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._dragging and (event.buttons() & Qt.MouseButton.LeftButton):
+            self.setValue(self._value_at_x(event.position().x()))
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._dragging:
+            self._dragging = False
+            self.setSliderDown(False)
+            self.update()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        pal = editorial_palette(self.host.theme_name)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        cy = self.height() / 2.0
+        left = self._PAD
+        right = max(left + 1.0, self.width() - self._PAD)
+        cx = self._handle_x()
+        gh = self._GROOVE_H
+        gr = gh / 2.0
+
+        # Background groove
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(pal['soft']))
+        p.drawRoundedRect(QRectF(left, cy - gr, right - left, gh), gr, gr)
+
+        # Active amber fill
+        if cx > left + 0.5:
+            p.setBrush(QColor(pal['amber']))
+            p.drawRoundedRect(QRectF(left, cy - gr, cx - left, gh), gr, gr)
+
+        # Crisp circular handle
+        r = self._HANDLE_R + (0.35 if (self._hovered or self._dragging) else 0.0)
+        fill = pal['surface'] if (self._hovered and self.host.theme_name == '亮色') else '#FFFFFF'
+        p.setPen(QPen(QColor(pal['amber']), 1.9 if (self._hovered or self._dragging) else 1.8))
+        p.setBrush(QColor(fill))
+        p.drawEllipse(QPointF(cx, cy), r, r)
+
+
 class ThemeThumbnailCard(QAbstractButton):
     """Visual miniature paper swatch for intuitive Light / Dark theme selection."""
     def __init__(self, host, theme_name, title):
@@ -976,7 +1079,7 @@ class ClassicSettings(ClassicDialog):
         op_head.addWidget(self.percent)
         self.body.addLayout(op_head)
 
-        self.opacity = QSlider(Qt.Orientation.Horizontal)
+        self.opacity = EditorialSlider(host, Qt.Orientation.Horizontal)
         self.opacity.setRange(0, 100)
         self.opacity.setValue(host.opacity)
         self.opacity.valueChanged.connect(self.change_opacity)
@@ -1103,15 +1206,16 @@ class ClassicSettings(ClassicDialog):
             self.font_picker.setCurrentIndex(index)
             self.font_picker.setToolTip(host.font_family)
 
+        ruler_btn_h = max(24, QFontMetrics(ui_font).height() + 4)
         for size, button in self.size_buttons.items():
             button.setChecked(size == host.font_size)
             button.setFont(ui_font)
-            button.setFixedHeight(24)
+            button.setFixedHeight(ruler_btn_h)
 
         self.bold.setChecked(host.font_bold)
         self.bold.setFont(ui_font)
         apply_settings_action(self.bold, host)
-        self.bold.setFixedHeight(30)
+        self.bold.setFixedHeight(ruler_btn_h + 8)
         self.bold.setFixedWidth(max(58, self.bold.fontMetrics().horizontalAdvance('加粗') + 26))
 
         for lbl in self.switch_labels:
